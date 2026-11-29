@@ -139,6 +139,9 @@ type HostDoctor interface {
 
 // Options configures an Agent.
 type Options struct {
+	// StopFreeGiB pauses new runner admission below this reserve; zero disables it.
+	StopFreeGiB float64
+	diskSpace   func(string) (int64, int64, bool)
 	// Doctor is enabled by production wiring; tests inject a fake or leave it nil.
 	// Production passes a *hosttune.Monitor, whose methods are all safe on a
 	// nil receiver, because a typed nil inside an interface is not a nil
@@ -691,7 +694,9 @@ func (a *Agent) Join(ctx context.Context, joinToken string) error {
 		Version:         version.Version,
 		Features:        a.features(),
 		Labels:          a.opts.Labels,
-		Backends:        infos,
+		// Paused for disk already, so that a host restarted below its reserve is
+		// not placeable until its first heartbeat says so.
+		Backends: a.diskBackends(infos, a.diskPause()),
 		// A host that has joined before proves it is itself with the token it
 		// still holds, which is what lets it reclaim its own row rather than
 		// being refused as a name collision. A first join has none, and sending
@@ -1066,6 +1071,10 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	total, free := a.workDirSpace()
 	update, delivery := a.updateReport()
 	features := a.features()
+	// Measured once, and as late as it can be, so that the beat carries the
+	// freshest figure and the field and the overlay on the backends below cannot
+	// disagree about a disk that is changing under them.
+	pause := a.diskPause()
 	resp, err := a.tr.Heartbeat(hctx, HeartbeatRequest{
 		Doctor:            a.latestDoctor(ctx),
 		Usage:             a.hostUsage(infos, cpus, memoryMB),
@@ -1080,13 +1089,14 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		DiskKind:          m.DiskKind,
 		DiskTotalMB:       total,
 		DiskFreeMB:        free,
-		Backends:          infos,
+		Backends:          a.diskBackends(infos, pause),
 		Runners:           runners,
 		Runtime:           a.runtimeReport(),
 		Update:            update,
 		UpdateUnsupported: string(a.updateUnsupported(features, infos)),
 		Caches:            a.opts.Backends.CacheStats(),
 		RegistryMirror:    a.opts.Backends.RegistryMirrorReport(),
+		DiskPause:         pause,
 	})
 	if err != nil {
 		a.expireBoosts(ctx)
@@ -1831,6 +1841,23 @@ func (a *Agent) handleCreate(ctx context.Context, task Task, release func()) {
 			TaskID: task.ID, Kind: task.Kind, RunnerID: task.RunnerID, OK: true,
 			Handle: handle, State: state, CompletedAt: now,
 		})
+		return
+	}
+
+	// Only a runner this host does not already have costs disk, so the reserve
+	// is checked here, after the redelivery answer above. Refusing earlier
+	// would report a live runner as failed when its create came round again
+	// below the reserve.
+	if why := a.diskRefusal(); why != "" {
+		release()
+		// The controller learns of the pause from a heartbeat, and the next one
+		// may be most of a minute away. Every create it sends until then is
+		// refused here and counted as a start failure, which backs the whole
+		// pool off, its healthy hosts included. So it is told now.
+		if err := a.heartbeat(ctx); err != nil {
+			a.log.Warn("could not tell the controller that new runners are paused for disk; it learns at the next heartbeat", "error", err)
+		}
+		a.reportFailure(ctx, task, why, store.FaultBackend)
 		return
 	}
 

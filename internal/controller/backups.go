@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -288,7 +289,19 @@ func (c *Controller) BackupStatus() BackupStatus {
 func (c *Controller) nextBackupDue(cfg *config.Config) time.Time {
 	entries, err := backup.List(backup.Dir(cfg))
 	if err != nil {
-		return time.Time{}
+		// A directory that cannot be listed is not evidence that no backup
+		// exists: due-now here would take one every minute. The last
+		// scheduled attempt stands in for the newest copy, but only when it
+		// worked: after a failure, due-now leaves the retry to the back-off.
+		// The attempt is kept in memory, so each restart while the directory
+		// cannot be listed takes one more backup, which is bounded.
+		c.backups.mu.Lock()
+		last, failing := c.backups.lastAttemptAt, c.backups.lastError != ""
+		c.backups.mu.Unlock()
+		if last.IsZero() || failing {
+			return time.Time{}
+		}
+		return last.Add(cfg.Backup.Interval)
 	}
 	for _, e := range entries {
 		if e.Source == backup.SourceUploaded || e.Source == backup.SourceFetched || e.Problem != "" {
@@ -418,8 +431,8 @@ func (c *Controller) NoteManualBackup() {
 }
 
 // backupProblems is what the drawer says about backups: a schedule that is
-// failing, a restore that is waiting for a restart, and a restore that did not
-// happen.
+// failing, copies the service cannot read, a restore that is waiting for a
+// restart, and a restore that did not happen.
 func (c *Controller) backupProblems(ctx context.Context) []Problem {
 	var out []Problem
 	status := c.BackupStatus()
@@ -434,6 +447,33 @@ func (c *Controller) backupProblems(ctx context.Context) []Problem {
 			Fix:      "check that " + status.Directory + " exists, is writable by the controller, and has room for a copy of the database; or take one from the Backups tab and read the error there.",
 			Since:    &at,
 		})
+	}
+	// The Backups tab already lists these, but retention and the offsite copy
+	// leave them alone, so an operator who never opens that tab would keep
+	// them for good without being told. The listing's own verdict is the
+	// only test: a second way of deciding would one day disagree with the tab.
+	// shortcut: the directory is listed again on every pass that works the problems out; cache it beside the status if a backup directory grows to hundreds of copies.
+	if entries, err := backup.List(status.Directory); err == nil {
+		var unreadable []string
+		for _, e := range entries {
+			if e.Source == backup.SourceUnknown {
+				unreadable = append(unreadable, e.ID+" ("+e.Dir+")")
+			}
+		}
+		if len(unreadable) > 0 {
+			title, them := "a backup cannot be read by the service", "it"
+			if len(unreadable) > 1 {
+				title, them = fmt.Sprintf("%d backups cannot be read by the service", len(unreadable)), "each of them"
+			}
+			out = append(out, Problem{
+				Code:     "backup.unreadable",
+				Severity: config.SeverityWarning,
+				Setting:  "backup.directory",
+				Title:    title,
+				Detail:   "the service cannot read " + strings.Join(unreadable, ", ") + ". This is usually a copy an upgrade run as root left owned by root. It cannot be restored, verified or sent offsite, and retention never removes it, so it counts towards no limit and stays until somebody acts.",
+				Fix:      "as root, give " + them + " to the owner of the backup directory with `chown -R --reference=" + status.Directory + " <path>`, or remove " + them + " with `rm -r <path>` if the copy is not wanted.",
+			})
+		}
 	}
 	dbPath := c.DatabasePath()
 	if staged, err := backup.LoadStaged(dbPath); err == nil && staged != nil {

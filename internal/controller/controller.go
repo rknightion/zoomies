@@ -398,6 +398,12 @@ type Controller struct {
 	// pool.registry_mirror_unused are raised from.
 	mirrorMu    sync.Mutex
 	mirrorHosts map[string]backend.RegistryMirrorReport
+	// diskPauses is what each host's agent last said about its disk reserve
+	// holding new runners back, for host.disk_reserve. Memory only, as the mirror
+	// figures are: it is what the agent says now, the next heartbeat repeats it,
+	// and an agent that says nothing has recovered.
+	diskMu     sync.Mutex
+	diskPauses map[string]agent.DiskPause
 	// pairs is what each docker-in-docker pool's runners have recently used of
 	// the two halves of their slot -- see pairWindow. Memory only, on purpose:
 	// it is evidence for advice, and forgetting it on a restart costs the advice
@@ -1043,6 +1049,20 @@ func (c *Controller) Config() *config.Config { return c.live.Load() }
 // cfg is Config for the controller's own code, kept short because it is read
 // on every pass.
 func (c *Controller) cfg() *config.Config { return c.live.Load() }
+
+// cpuThresholds is the set of CPU figures the scheduler settings give, stamped
+// on every host measurement so that what reads the hold later judges by the
+// same figures the hold was decided on.
+func (c *Controller) cpuThresholds() store.CPUThresholds {
+	s := c.cfg().Scheduler
+	return store.CPUThresholds{
+		HoldPercent:        s.CPUHoldPercent,
+		HoldWindow:         s.CPUHoldWindow,
+		ReleasePercent:     s.CPUReleasePercent,
+		PacedPercent:       s.CPUPacedPercent,
+		ElasticBusyPercent: s.ElasticCPUBusyPercent,
+	}.OrDefault()
+}
 
 // UpdateConfig changes the running configuration.
 //

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_from": "5e194f3",
+  "generated_from": "c3f958ad",
   "entries": [
     {
       "id": "agent.backend_missing",
@@ -69,6 +69,20 @@
       "fix": "Must be at least 1, or the host can never take a runner.",
       "verify": null,
       "setting": "agent.capacity",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-agent",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-agent"
+    },
+    {
+      "id": "agent.disk",
+      "kind": "problem",
+      "title": "agent.disk",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "A disk threshold is not a finite number of at least 0, or the warning percentage is above 100. The finding names the setting and its value.",
+      "fix": "A disk threshold is not a finite number of at least 0, or the warning percentage is above 100. The finding names the setting and its value.",
+      "verify": null,
+      "setting": "agent.disk",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-agent",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-agent"
     },
@@ -893,6 +907,19 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-pools-jobs-and-runners"
     },
     {
+      "id": "backup.unreadable",
+      "kind": "problem",
+      "title": "backup.unreadable",
+      "category": "capacity",
+      "severity": "warning",
+      "detection": "runtime",
+      "detects": "The backup directory holds one or more copies the service cannot read, and the entry names each with its path. This is usually a copy an earlier `sudo zoomies upgrade` left owned by root. The Backups tab lists it with the source `unknown`; it cannot be restored, verified or sent offsite, and retention leaves it alone, so it counts towards no limit and stays until somebody acts. As root, give it to the owner of the backup directory (`chown -R --reference=\u003cbackup directory\u003e \u003cpath\u003e`), or remove it if the copy is not wanted.",
+      "fix": "The backup directory holds one or more copies the service cannot read, and the entry names each with its path. This is usually a copy an earlier `sudo zoomies upgrade` left owned by root. The Backups tab lists it with the source `unknown`; it cannot be restored, verified or sent offsite, and retention leaves it alone, so it counts towards no limit and stays until somebody acts. As root, give it to the owner of the backup directory (`chown -R --reference=\u003cbackup directory\u003e \u003cpath\u003e`), or remove it if the copy is not wanted.",
+      "verify": "The entry goes on the next pass, and the Backups tab shows the copy with its real source.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-pools-jobs-and-runners",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-pools-jobs-and-runners"
+    },
+    {
       "id": "bind.empty",
       "kind": "problem",
       "title": "bind.empty",
@@ -1371,6 +1398,20 @@
       "fix": "A cordoned host could run jobs that are queued. Cordoning is deliberate, so this is a reminder rather than a fault.",
       "verify": "The entry leaves the list once the host is uncordoned or the queued jobs have been taken by another host.",
       "status_sentence": "A machine is being taken out of service once its current jobs finish.",
+      "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
+    },
+    {
+      "id": "host.disk_reserve",
+      "kind": "problem",
+      "title": "host.disk_reserve",
+      "category": "reliability",
+      "severity": "warning",
+      "detection": "runtime",
+      "detects": "A host that is heartbeating has its disk reserve ([`agent.disk.stop_free_gib`](configuration.md#disk-reserve)) holding its new runners back: the free space on the filesystem holding `agent.work_dir` is below the reserve, or the agent could not measure it, which pauses too. The entry says which, with the figures. Runners already there carry on and finish. The host is healthy and its container runtime is not at fault; its backends show as unavailable only so that a controller older than this code stops placing work there. The reserve measures the work directory only, so it suits a host running the process backend.",
+      "fix": "A host that is heartbeating has its disk reserve ([`agent.disk.stop_free_gib`](configuration.md#disk-reserve)) holding its new runners back: the free space on the filesystem holding `agent.work_dir` is below the reserve, or the agent could not measure it, which pauses too. The entry says which, with the figures. Runners already there carry on and finish. The host is healthy and its container runtime is not at fault; its backends show as unavailable only so that a controller older than this code stops placing work there. The reserve measures the work directory only, so it suits a host running the process backend.",
+      "verify": "Free space on the host's work directory, or lower `agent.disk.stop_free_gib` on it. The next heartbeat clears this once the free space is back at or above the reserve, and the host takes runners again without an uncordon or a restart.",
+      "status_sentence": "A machine is short of disk, so it is taking no new jobs until it has room again.",
       "docs_html": "https://zoomies.sh/problem-codes/#runtime-hosts-and-installations",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#runtime-hosts-and-installations"
     },
@@ -3660,6 +3701,62 @@
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },
     {
+      "id": "scheduler.cpu_hold_percent",
+      "kind": "problem",
+      "title": "scheduler.cpu_hold_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 95.",
+      "fix": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 95.",
+      "verify": null,
+      "setting": "scheduler.cpu_hold_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.cpu_hold_window",
+      "kind": "problem",
+      "title": "scheduler.cpu_hold_window",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a window no longer than the throttle ladder's step, 2m; 30s is the default.",
+      "fix": "Use a window no longer than the throttle ladder's step, 2m; 30s is the default.",
+      "verify": null,
+      "setting": "scheduler.cpu_hold_window",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.cpu_paced_percent",
+      "kind": "problem",
+      "title": "scheduler.cpu_paced_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 85.",
+      "fix": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 85.",
+      "verify": null,
+      "setting": "scheduler.cpu_paced_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.cpu_release_percent",
+      "kind": "problem",
+      "title": "scheduler.cpu_release_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a share from 1 to 100 below `scheduler.cpu_hold_percent`, so a held host can be released; the default, 85, is 10 points below the default start line.",
+      "fix": "Use a share from 1 to 100 below `scheduler.cpu_hold_percent`, so a held host can be released; the default, 85, is 10 points below the default start line.",
+      "verify": null,
+      "setting": "scheduler.cpu_release_percent",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
       "id": "scheduler.default_runner_limits_off",
       "kind": "problem",
       "title": "scheduler.default_runner_limits_off",
@@ -3670,6 +3767,20 @@
       "fix": "A pool that sets no `cpus` or `memory_mb` gets runners with no cgroup limit at all, so a host's worth of them can each take every core and all of the memory; the shape that stops Docker answering. Leave it on, or set both on every pool.",
       "verify": null,
       "setting": "scheduler.default_runner_limits",
+      "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
+      "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
+    },
+    {
+      "id": "scheduler.elastic_cpu_busy_percent",
+      "kind": "problem",
+      "title": "scheduler.elastic_cpu_busy_percent",
+      "category": "configuration",
+      "severity": "error",
+      "detection": "static",
+      "detects": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 85.",
+      "fix": "Use a share of the host's CPU from 1 to 100, or 0 for the default, 85.",
+      "verify": null,
+      "setting": "scheduler.elastic_cpu_busy_percent",
       "docs_html": "https://zoomies.sh/problem-codes/#configuration-the-scheduler-and-the-rest",
       "docs_md": "https://github.com/eyupio/zoomies/blob/main/docs/problem-codes.md#configuration-the-scheduler-and-the-rest"
     },

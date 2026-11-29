@@ -413,6 +413,18 @@ var registry = buildRegistry([]Setting{
 		RestartReason: "the host row is claimed under this name when the agent enrols",
 	},
 	{
+		Key: "agent.disk.warn_free_percent", Label: "Free disk warning percentage", Env: "ZOOMIES_AGENT_DISK_WARN_FREE_PERCENT", Kind: KindFloat, Scope: ScopeInstance,
+		Summary: "Warn below this percentage of free work-directory disk. Defaults to 10; 0 disables the percentage warning.", RestartReason: "the agent disk policy is loaded at startup",
+	},
+	{
+		Key: "agent.disk.warn_free_gib", Label: "Free disk warning reserve", Env: "ZOOMIES_AGENT_DISK_WARN_FREE_GIB", Kind: KindFloat, Scope: ScopeInstance,
+		Summary: "Warn below this many GiB of free work-directory disk. Defaults to 10; 0 disables this warning.", RestartReason: "the agent disk policy is loaded at startup",
+	},
+	{
+		Key: "agent.disk.stop_free_gib", Label: "Free disk admission reserve", Env: "ZOOMIES_AGENT_DISK_STOP_FREE_GIB", Kind: KindFloat, Scope: ScopeInstance,
+		Summary: "Pause new runners below this many GiB of free work-directory disk. It measures the filesystem holding agent.work_dir only, which is where the process backend keeps its runners; a container backend's images live under the daemon's own root and are not measured. Running jobs finish; admission resumes when free space recovers. Defaults to 0, disabled.", RestartReason: "the agent disk policy is loaded at startup",
+	},
+	{
 		Key: "agent.capacity", Label: "Runners per host", Env: "ZOOMIES_AGENT_CAPACITY", Kind: KindInt, Scope: ScopeInstance,
 		Summary:       "How many runners this host will hold at once when it first enrols. It defaults to one per two cores, which leaves the machine room to breathe. Afterwards the host's own row holds it: change it on the host's card, or with `zoomies hosts edit --capacity`.",
 		RestartReason: "the agent reports its capacity when it first enrols, and the host's row holds it from then on",
@@ -777,6 +789,26 @@ var registry = buildRegistry([]Setting{
 	{
 		Key: "scheduler.default_runner_limits", Label: "Default runner limits", Env: "ZOOMIES_DEFAULT_RUNNER_LIMITS", Kind: KindBool, Scope: ScopeInstance, Live: true,
 		Summary: "Give a runner whose pool sets no CPU or memory limit one slot's share of its host as a real limit. Off, a host's worth of them can each take every core.",
+	},
+	{
+		Key: "scheduler.cpu_hold_percent", Label: "CPU hold: start line", Env: "ZOOMIES_CPU_HOLD_PERCENT", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "The CPU occupancy of a host, with CPU lent to runners taken out, at which the clock towards holding new starts begins, from 1 to 100. Default 95. New starts are held once it has stayed there for scheduler.cpu_hold_window; runners already running are never touched.",
+	},
+	{
+		Key: "scheduler.cpu_hold_window", Label: "CPU hold: how long", Env: "ZOOMIES_CPU_HOLD_WINDOW", Kind: KindDuration, Scope: ScopeInstance, Live: true,
+		Summary: "How long a host's CPU has to stay at or above scheduler.cpu_hold_percent before new starts are held. Default 30s, at most 2m, the throttle ladder's step, which the hold feeds.",
+	},
+	{
+		Key: "scheduler.cpu_release_percent", Label: "CPU hold: release line", Env: "ZOOMIES_CPU_RELEASE_PERCENT", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "The CPU occupancy below which a held host takes new starts again and a throttled host counts as calm, from 1 to 100 and below scheduler.cpu_hold_percent. Default 85.",
+	},
+	{
+		Key: "scheduler.cpu_paced_percent", Label: "Paced starts: CPU line", Env: "ZOOMIES_CPU_PACED_PERCENT", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "The CPU occupancy at or above which runners are started a few at a time, each waiting for the ones before it to come up, from 1 to 100. Default 85.",
+	},
+	{
+		Key: "scheduler.elastic_cpu_busy_percent", Label: "Elastic CPU: busy line", Env: "ZOOMIES_ELASTIC_CPU_BUSY_PERCENT", Kind: KindFloat, Scope: ScopeInstance, Live: true,
+		Summary: "The CPU occupancy at or above which a host lends its runners no spare CPU, from 1 to 100. Default 85.",
 	},
 	{
 		Key: "scheduler.host_throttling", Label: "Throttle hosts under pressure", Env: "ZOOMIES_HOST_THROTTLING", Kind: KindBool, Scope: ScopeInstance, Live: true,

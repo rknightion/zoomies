@@ -275,6 +275,11 @@ scheduler:
   registration_concurrency: 1 # ZOOMIES_REGISTRATION_CONCURRENCY -- per installation; 1–16
   max_creates_per_tick: 10      # ZOOMIES_MAX_CREATES_PER_TICK
   default_runner_limits: true   # ZOOMIES_DEFAULT_RUNNER_LIMITS -- a pool with no cpus or memory_mb gets one slot's share of its host; off is warned about
+  cpu_hold_percent: 95          # ZOOMIES_CPU_HOLD_PERCENT -- CPU at which the clock towards holding new starts begins
+  cpu_hold_window: 30s          # ZOOMIES_CPU_HOLD_WINDOW -- how long CPU stays there before starts are held; at most 2m
+  cpu_release_percent: 85       # ZOOMIES_CPU_RELEASE_PERCENT -- CPU under which the hold lifts; below cpu_hold_percent
+  cpu_paced_percent: 85         # ZOOMIES_CPU_PACED_PERCENT -- CPU from which runners start a few at a time
+  elastic_cpu_busy_percent: 85  # ZOOMIES_ELASTIC_CPU_BUSY_PERCENT -- CPU from which no spare CPU is lent
   host_throttling: true         # ZOOMIES_HOST_THROTTLING -- step an overwhelmed host down and lift it after calm; off is warned about
   host_auto_adjust: true        # ZOOMIES_HOST_AUTO_ADJUST -- keep every host at its recommended capacity and reserve; a host can override
   auto_rerun: false             # ZOOMIES_AUTO_RERUN -- re-run a job whose runner died under it; on is warned about
@@ -438,6 +443,9 @@ settings page reports rather than refusing the edit.
 | `agent.registry_auth` | `ZOOMIES_REGISTRY_AUTH` | next restart | Registry credentials: A base64 X-Registry-Auth value, or the auths map of a docker config.json for one credential per registry, that the container backends send when they pull. Without it a pool on a private registry cannot use pinned-only pulls at all. |
 | `agent.runner_download_url` | `ZOOMIES_AGENT_RUNNER_DOWNLOAD_URL` | next restart | Runner download mirror: Where the process backend fetches runner archives from, for hosts that mirror releases internally. The path below it is the same. |
 | `agent.runner_sha256` | `ZOOMIES_AGENT_RUNNER_SHA256` | next restart | Runner archive digest: The expected digest of the actions/runner archive the process backend downloads. Zoomies ships the digest for the release it pins; supply one when you pin another. |
+| `agent.disk.warn_free_percent` | `ZOOMIES_AGENT_DISK_WARN_FREE_PERCENT` | next restart | Free disk warning percentage: Warn below this percentage of free work-directory disk. Defaults to 10; 0 disables the percentage warning. |
+| `agent.disk.warn_free_gib` | `ZOOMIES_AGENT_DISK_WARN_FREE_GIB` | next restart | Free disk warning reserve: Warn below this many GiB of free work-directory disk. Defaults to 10; 0 disables this warning. |
+| `agent.disk.stop_free_gib` | `ZOOMIES_AGENT_DISK_STOP_FREE_GIB` | next restart | Free disk admission reserve: Pause new runners below this many GiB of free work-directory disk. Running jobs finish; admission resumes when free space recovers. Defaults to 0, disabled. See [Disk reserve](#disk-reserve). |
 | `agent.work_dir` | `ZOOMIES_WORK_DIR` | next restart | Working directory: Where runner working directories and the agent's own credentials live. |
 | `agent.process_isolation` | `ZOOMIES_AGENT_PROCESS_ISOLATION` | on the agent's own host | Process isolation: What keeps a process-backend job off this machine: vmpal runs each runner in a throwaway macOS VM, user runs each job as a local account of its own on a Mac with its home wiped afterwards, none runs it directly on the host. A remote agent on a Mac must have this in its config file. |
 | `agent.vmpal.binary` | `ZOOMIES_AGENT_VMPAL_BINARY` | on the agent's own host | VMPal command: The absolute path of the vmpal command. |
@@ -449,6 +457,46 @@ settings page reports rather than refusing the edit.
 | `agent.vmpal.policy_check` | `ZOOMIES_AGENT_VMPAL_POLICY_CHECK` | on the agent's own host | VMPal policy check: The absolute path of the command that attests this Mac's firewall policy. Required with vmpal isolation. |
 | `agent.vmpal.egress_must_allow` | `ZOOMIES_AGENT_VMPAL_EGRESS_MUST_ALLOW` | on the agent's own host | VMPal egress that must work: The host:port targets a clone must reach before it is given a credential. Required with vmpal isolation. |
 | `agent.vmpal.egress_must_block` | `ZOOMIES_AGENT_VMPAL_EGRESS_MUST_BLOCK` | on the agent's own host | VMPal egress that must fail: The IP-literal host:port targets a clone must not reach before it is given a credential. Required with vmpal isolation. |
+
+#### Disk reserve
+
+```yaml
+agent:
+  disk:
+    warn_free_percent: 10
+    warn_free_gib: 10
+    stop_free_gib: 0
+```
+
+The two warning levels feed the host-health check for free space and change
+nothing else. The reserve, `stop_free_gib`, is the only one that stops work:
+below it the agent refuses to create a runner and reports its backends
+unavailable, so the controller places nothing there, and the controller raises
+[`host.disk_reserve`](problem-codes.md) so the host reads as short of disk and
+not as a broken runtime. Running jobs and cleanup continue, and a create the host already carries out is acknowledged, not
+refused, so a redelivered task cannot fail a live runner. Admission resumes at or
+above the threshold. An unmeasurable disk pauses admission when a reserve is
+enabled. Zero disables it.
+
+The reserve measures the filesystem holding `agent.work_dir` and nothing else.
+That is where the process backend keeps its runners; Docker and Podman keep
+images and layers under the daemon's own root, which it does not look at, so it
+is meant for hosts running the process backend.
+
+The warning levels apply to every host-health check: the controller's and the
+agent's own, `zoomies doctor`, and the host-health service on a container
+deployment. `zoomies doctor` reads the levels saved on the Settings page from
+the deployment's database, which it opens read-only, looking at `database.path`
+and then beside the work directory (where a container deployment keeps it). The
+host-health service reads them again every minute, so a change reaches its report
+without a restart. Where the database cannot be read, a host is judged by
+`zoomies.yaml` and the environment, 10% and 10 GiB unless they say otherwise;
+the host-health service, which has read it before, keeps the levels it had.
+`zoomies doctor` takes every saved setting this way and not the levels alone, so
+a saved `agent.work_dir` or `agent.docker_host` is the one it inspects, as it is
+the one the controller runs with; `--work-dir` and `--docker-host` still win.
+The warnings are Linux-only; the reserve works on macOS, Linux and Windows. GiB
+means 1,073,741,824 bytes. The reserve needs an agent restart.
 
 ### `assistant`
 
@@ -755,6 +803,11 @@ the validator says so with `limits.loopback`.
 | `scheduler.auto_rerun_limit` | `ZOOMIES_AUTO_RERUN_LIMIT` | at once | Automatic re-runs per workflow run: How many times one run may be re-run automatically (1–5), counted from GitHub's own run attempt. |
 | `scheduler.default_runner_limits` | `ZOOMIES_DEFAULT_RUNNER_LIMITS` | at once | Default runner limits: Give a runner whose pool sets no CPU or memory limit one slot's share of its host as a real limit. Off, a host's worth of them can each take every core. |
 | `scheduler.drain_timeout` | `ZOOMIES_DRAIN_TIMEOUT` | at once | Drain timeout: Fail a runner that has been draining this long with no job left on it. A runner still finishing a job is never touched by it. |
+| `scheduler.cpu_hold_percent` | `ZOOMIES_CPU_HOLD_PERCENT` | at once | CPU hold: start line: The CPU occupancy of a host, with CPU lent to runners taken out, at which the clock towards holding new starts begins, from 1 to 100. Default `95`. New starts are held once it has stayed there for `scheduler.cpu_hold_window`; runners already running are never touched. |
+| `scheduler.cpu_hold_window` | `ZOOMIES_CPU_HOLD_WINDOW` | at once | CPU hold: how long: How long a host's CPU has to stay at or above `scheduler.cpu_hold_percent` before new starts are held. Default `30s`, at most `2m`, the throttle ladder's step, which the hold feeds. |
+| `scheduler.cpu_release_percent` | `ZOOMIES_CPU_RELEASE_PERCENT` | at once | CPU hold: release line: The CPU occupancy below which a held host takes new starts again and a throttled host counts as calm, from 1 to 100 and below `scheduler.cpu_hold_percent`. Default `85`. |
+| `scheduler.cpu_paced_percent` | `ZOOMIES_CPU_PACED_PERCENT` | at once | Paced starts: CPU line: The CPU occupancy at or above which runners are started a few at a time, each waiting for the ones before it to come up, from 1 to 100. Default `85`. |
+| `scheduler.elastic_cpu_busy_percent` | `ZOOMIES_ELASTIC_CPU_BUSY_PERCENT` | at once | Elastic CPU: busy line: The CPU occupancy at or above which a host lends its runners no spare CPU, from 1 to 100. Default `85`. |
 | `scheduler.host_throttling` | `ZOOMIES_HOST_THROTTLING` | at once | Throttle hosts under pressure: Let the controller throttle a host its measurements say is overwhelmed, and step it back up after a stretch of calm. |
 | `scheduler.host_auto_adjust` | `ZOOMIES_HOST_AUTO_ADJUST` | at once | Keep hosts at their recommended size: Let the controller keep every host's capacity and reserve at what Zoomies recommends for its machine, disk and the pools' runner size, and re-work them as the host reports and the pools change. This covers hosts the fleet rents from a provider. A host can be set on or off by itself. On by default; a host set to never adjust keeps the figures an operator typed. |
 | `scheduler.host_order` | `ZOOMIES_HOST_ORDER` | at once | Host placement order: Which host a runner prefers once the spec score has decided. `headroom` (default) picks the one with the most CPU and memory left afterwards, which spreads work. `largest_standard` picks the one whose runner of the pool is biggest, which suits a mixed fleet sized by runner profile. `best_fit` picks the one with the least left, filling one host before starting the next. Hosts are ranked first by what their agents report (more and faster CPU, memory and disk score higher) and by any operator's pin, so the order only chooses between hosts of the same priority. It only ever chooses among hosts that already fit, so it moves where runners go and never whether they start. |

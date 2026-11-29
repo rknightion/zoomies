@@ -736,8 +736,24 @@ type GitHub struct {
 	RunnerVersion string `yaml:"runner_version"`
 }
 
+// AgentDisk is how much free disk the agent's work directory should keep. The
+// two warning levels feed doctor's free-space check and change nothing else;
+// the stop reserve is the only one that changes what the agent does.
+type AgentDisk struct {
+	// WarnFreePercent warns below this share of the filesystem free. Zero
+	// turns the percentage warning off.
+	WarnFreePercent float64 `yaml:"warn_free_percent"`
+	// WarnFreeGiB warns below this many GiB free. Zero turns it off.
+	WarnFreeGiB float64 `yaml:"warn_free_gib"`
+	// StopFreeGiB refuses new runners below this many GiB free, so a job that
+	// would fill the disk is not started on a host already close to it. Running
+	// jobs are never touched. Zero, the default, turns the reserve off.
+	StopFreeGiB float64 `yaml:"stop_free_gib"`
+}
+
 // Agent configures the runner-executing half of the system.
 type Agent struct {
+	Disk AgentDisk `yaml:"disk"`
 	// Embedded runs an agent inside the controller process, so the single-VM
 	// case needs exactly one process.
 	Embedded bool   `yaml:"embedded"`
@@ -1047,6 +1063,25 @@ type Scheduler struct {
 	// survives a controller restart, and a re-run an operator asked for by
 	// hand counts against it like any other.
 	AutoRerunLimit int `yaml:"auto_rerun_limit"`
+	// CPUHoldPercent is the CPU occupancy, as a share of the host with lent CPU
+	// taken out, at which the clock towards holding new starts begins. Zero is
+	// the default, 95.
+	CPUHoldPercent float64 `yaml:"cpu_hold_percent"`
+	// CPUHoldWindow is how long occupancy has to stay at or above
+	// CPUHoldPercent before new starts are held. Zero is the default, 30s; it
+	// can be no longer than the throttle ladder's step, which the hold feeds.
+	CPUHoldWindow time.Duration `yaml:"cpu_hold_window"`
+	// CPUReleasePercent is the occupancy below which a hold is lifted and a
+	// throttled host counts as calm again. Zero is the default, 85; it has to
+	// be below CPUHoldPercent, or a host would be released while still held.
+	CPUReleasePercent float64 `yaml:"cpu_release_percent"`
+	// CPUPacedPercent is the occupancy at or above which runners are started a
+	// few at a time, each waiting for the ones before it to come up. Zero is
+	// the default, 85.
+	CPUPacedPercent float64 `yaml:"cpu_paced_percent"`
+	// ElasticCPUBusyPercent is the occupancy at or above which a host lends
+	// its runners no spare CPU. Zero is the default, 85.
+	ElasticCPUBusyPercent float64 `yaml:"elastic_cpu_busy_percent"`
 	// HostThrottling lets the controller throttle a host whose measurements
 	// say it is overwhelmed: fewer slots, and a lower CPU quota on the runners
 	// already on it, stepped back up after a stretch of calm. Off, the
@@ -1380,6 +1415,7 @@ func Default() *Config {
 			RunnerImage:               DefaultRunnerImage,
 		},
 		Agent: Agent{
+			Disk:              AgentDisk{WarnFreePercent: 10, WarnFreeGiB: 10},
 			Embedded:          true,
 			Capacity:          defaultCapacity(),
 			Backend:           "docker",
@@ -1422,6 +1458,11 @@ func Default() *Config {
 			HistoryMaxMultiple:      2,
 			ElasticCPUHistory:       "shadow",
 			HostThrottling:          true,
+			CPUHoldPercent:          95,
+			CPUHoldWindow:           30 * time.Second,
+			CPUReleasePercent:       85,
+			CPUPacedPercent:         85,
+			ElasticCPUBusyPercent:   85,
 			HostAutoAdjust:          true,
 			AutoRerunLimit:          1,
 			// Everything about size classes is off until an operator turns it

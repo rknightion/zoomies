@@ -84,6 +84,10 @@ const (
 	// carried here, and a fetched one is the offsite copy of a fleet that has
 	// lost the local ones.
 	SourceFetched = "fetched"
+	// SourceUnknown is a backup this process cannot read, so nothing that
+	// could say who took it can be read either. It is listed, with its
+	// problem, rather than left out, and retention leaves it alone.
+	SourceUnknown = "unknown"
 )
 
 // ErrNotFound is a backup id that names nothing in the directory.
@@ -227,6 +231,10 @@ type TakeOptions struct {
 	TakenBy string
 	// Now is the clock; nil uses the wall clock.
 	Now func() time.Time
+	// Warn is told what did not stop the copy but an operator should read: a
+	// copy taken as root that could not be given to the account that owns the
+	// backup directory. Nil says nothing.
+	Warn func(format string, args ...any)
 }
 
 // Take writes a consistent copy of st into a new timestamped directory and
@@ -234,6 +242,10 @@ type TakeOptions struct {
 //
 // The copy is checked before it is reported, because the moment to find out
 // that a backup is unreadable is while the original is still there.
+//
+// Taken as root, the copy is given to whoever owns the backup directory, which
+// is the account the service runs as. Left root's, it is a backup the service
+// can neither list, prune nor ship.
 func Take(ctx context.Context, st *store.Store, opts TakeOptions) (*Entry, error) {
 	if opts.Config == nil {
 		return nil, errors.New("backup: a configuration is needed to say what is being backed up")
@@ -246,6 +258,9 @@ func Take(ctx context.Context, st *store.Store, opts TakeOptions) (*Entry, error
 	if root == "" {
 		root = Dir(opts.Config)
 	}
+	// Asked before MkdirAll, which as root would make a missing directory
+	// root's and leave nothing to inherit from.
+	uid, gid, handOn := inheritedOwner(root, os.Geteuid())
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, fmt.Errorf("backup: creating %s: %w", root, err)
 	}
@@ -265,6 +280,21 @@ func Take(ctx context.Context, st *store.Store, opts TakeOptions) (*Entry, error
 		}
 	}()
 
+	var made *os.Root
+	if handOn {
+		if made, err = openMade(dest, os.Geteuid()); err != nil {
+			// A share that sets the owner of everything on it (CIFS with uid=,
+			// sshfs, NFS with root squash) answers the same way as a directory
+			// swapped in by the service account, and the two cannot be told
+			// apart from here, so it is refused and the message names both.
+			return nil, fmt.Errorf("backup: %s does not belong to root just after root made it (%w), so no copy was taken. "+
+				"Either something else writes to %s and replaced it, or %s is on a share that sets the owner of every file itself "+
+				"(CIFS, sshfs, NFS with root squash), where root cannot hand a copy over safely: there, take the backup as the account "+
+				"that owns %s and not as root, or run the upgrade with --no-backup after taking one that way", dest, err, root, root, root)
+		}
+		defer made.Close()
+	}
+
 	dbPath := filepath.Join(dest, DBName)
 	if err := st.Backup(ctx, dbPath); err != nil {
 		return nil, err
@@ -276,7 +306,19 @@ func Take(ctx context.Context, st *store.Store, opts TakeOptions) (*Entry, error
 	if err := writeManifest(dest, m); err != nil {
 		return nil, err
 	}
+	// The copy was written by name, so a name that now leads elsewhere means it is not all in this directory.
+	if handOn && !isMade(dest, made) {
+		return nil, fmt.Errorf("backup: %s was replaced while the copy was being taken, so the copy is not whole and was not kept; find out what else writes to %s, then take the backup again", dest, root)
+	}
 	ok = true
+	// The copy is sound whoever owns it, so a failure here is a warning and not
+	// a reason to throw away the one thing an upgrade is waiting on.
+	if handOn {
+		if err := handOver(root, made, uid, gid, (*os.Root).Lchown); err != nil && opts.Warn != nil {
+			opts.Warn("could not give the backup in %s to uid %d, the owner of %s, so the service may not be able to read it: %v; fix it with: sudo chown -R %d:%d %s",
+				dest, uid, root, err, uid, gid, dest)
+		}
+	}
 	return Get(root, filepath.Base(dest))
 }
 
@@ -571,7 +613,15 @@ func describe(root, id string) (*Entry, error) {
 		}
 		entry.Problem = "the database is missing from this backup; only its manifest is left"
 	default:
-		return nil, fmt.Errorf("backup: reading %s: %w", dir, dbErr)
+		// A backup this process cannot read (one an upgrade run as root left
+		// owned by root) is listed with its problem rather than failing the
+		// whole listing: retention would otherwise stop for every other
+		// backup, and the schedule would take one every minute. Without a
+		// manifest, retention leaves it alone. Its source is SourceUnknown,
+		// since nothing that could say where it came from can be read.
+		entry.Source = SourceUnknown
+		entry.Problem = fmt.Sprintf("this backup cannot be read: %v", dbErr)
+		return entry, nil
 	}
 
 	m, err := ReadManifest(dir)
