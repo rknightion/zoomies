@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -95,7 +96,7 @@ func TestTheLaunchdPlistRunsTheServiceAtNormalPriority(t *testing.T) {
 }
 
 func TestTheRootDaemonsPlistIsWrittenWhereLaunchdLoadsDaemons(t *testing.T) {
-	if got := LaunchdPlistPath("sh.zoomies.agent", true); got != "/Library/LaunchDaemons/sh.zoomies.agent.plist" {
+	if got := filepath.ToSlash(LaunchdPlistPath("sh.zoomies.agent", true)); got != "/Library/LaunchDaemons/sh.zoomies.agent.plist" {
 		t.Errorf("plist path = %s", got)
 	}
 }

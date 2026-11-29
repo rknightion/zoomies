@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -104,6 +105,9 @@ func TestJobUserAgentRefusesToStartWhenNotRoot(t *testing.T) {
 }
 
 func TestJobUserAgentRefusesAConfigReadableByOthers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the check reads POSIX file modes, and refuses the mode outright where there are none")
+	}
 	h := stubJobUsersHost(t)
 	checkJobUserPaths = installer.CheckJobUserPaths
 	cfg := jobUsersAgentConfig(t)

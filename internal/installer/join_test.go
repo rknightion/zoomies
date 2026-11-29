@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -649,6 +650,9 @@ func TestAJoinRefusesWhatCannotIsolateJobsBeforeSpendingTheToken(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "the real backend with no policy gate" && runtime.GOOS == "windows" {
+				t.Skip("the real backend's vmpal path is a macOS one, which is not absolute on Windows, so it is refused before it is probed")
+			}
 			ctrl := newJoinController(t)
 			opts := vmpalJoinOptions(t, ctrl.URL)
 			tc.change(t, &opts)
