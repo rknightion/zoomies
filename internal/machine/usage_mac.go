@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,10 +29,6 @@ import (
 // absent, which is not the same as zero.
 
 const (
-	// macCPUWindow is how long top watches before it prints the sample that
-	// counts. Its first sample is an average since boot, which says nothing about
-	// now, so the figure is read from the second.
-	macCPUWindow = 5 * time.Second
 	// macCPUEvery is the gap between one run's start and the next. A run holds a
 	// process for the window, so this keeps the cost of measuring well under the
 	// work being measured.
@@ -230,15 +225,4 @@ func (p *macCPUProbe) refresh() {
 	defer p.mu.Unlock()
 	p.running = false
 	p.busy, p.at, p.have = busy, p.now(), ok
-}
-
-// runTop runs the stock top for two samples, one window apart, with nothing
-// from the agent's environment and a locale that writes decimals with a point.
-func runTop(ctx context.Context) (string, error) {
-	cmd := exec.CommandContext(ctx, "/usr/bin/top", "-l", "2", "-s", strconv.Itoa(int(macCPUWindow/time.Second)), "-n", "0")
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"}
-	cmd.Dir = "/"
-	cmd.WaitDelay = 2 * time.Second
-	out, err := cmd.Output()
-	return string(out), err
 }

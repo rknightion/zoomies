@@ -72,6 +72,20 @@ func (darwinJobUserSystem) Owner(_ string, fi fs.FileInfo) (uid, gid int, ok boo
 	return fileOwner(fi)
 }
 
+// jobUserPsColumns is what ps is asked to print, one row for each process, and
+// what parseJobUserProcesses reads: pid, real user, effective user, percent of
+// one CPU and resident memory in KiB. The equals signs drop the header.
+const jobUserPsColumns = "pid=,ruid=,uid=,pcpu=,rss="
+
+// fileDev reads which filesystem a file is on.
+func fileDev(fi fs.FileInfo) (dev uint64, ok bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return uint64(st.Dev), true
+}
+
 func (darwinJobUserSystem) Dev(_ string, fi fs.FileInfo) (uint64, bool) { return fileDev(fi) }
 
 // mntNoWait is MNT_NOWAIT: the table as the kernel holds it, without asking each

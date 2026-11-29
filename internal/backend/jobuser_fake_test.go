@@ -573,24 +573,6 @@ func buildJobUserFixture(t *testing.T, f *fakeJobUsers, root, state string, capa
 	return &jobUserFixture{b: b, u: b.jobUsers, f: f, root: root, state: state}
 }
 
-// startedJobUserFixtureWithAccounts is startedJobUserFixture on a Mac where the
-// first existing accounts were made already, in the group, as an earlier agent
-// with a bigger capacity would have left them.
-func startedJobUserFixtureWithAccounts(t *testing.T, capacity, existing int) *jobUserFixture {
-	t.Helper()
-	x := newJobUserFixture(t, capacity)
-	x.f.groups[jobUserGroup] = jobUserGID
-	for n := 1; n <= existing; n++ {
-		x.f.users[jobUserName(n)] = jobUserUID(n)
-		x.f.groupOf[jobUserName(n)] = jobUserGID
-	}
-	if err := x.b.StartJobUsers(context.Background()); err != nil {
-		t.Fatalf("StartJobUsers: %v", err)
-	}
-	x.f.reset()
-	return x
-}
-
 // startedFixture is newJobUserFixture after StartJobUsers.
 func startedJobUserFixture(t *testing.T, capacity int, tweak ...func(*JobUserOptions)) *jobUserFixture {
 	t.Helper()

@@ -587,12 +587,8 @@ func (u *jobUsers) createAccount(ctx context.Context, s *jobUserSlot) error {
 	return nil
 }
 
-// jobUserPsColumns is what ps is asked to print, one row for each process, and
-// what parseJobUserProcesses reads: pid, real user, effective user, percent of
-// one CPU and resident memory in KiB. The equals signs drop the header.
-const jobUserPsColumns = "pid=,ruid=,uid=,pcpu=,rss="
-
-// parseJobUserProcesses reads ps -ax -o jobUserPsColumns.
+// parseJobUserProcesses reads ps -ax -o jobUserPsColumns, which the darwin
+// system runs.
 //
 // The three ids are strict: whose process it is decides what a reset kills and
 // whether a slot is judged empty. The two usage figures are not: they only

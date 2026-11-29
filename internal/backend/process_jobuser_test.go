@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -456,7 +455,11 @@ func TestJobUserHostIsNotHeldByRunnersThatExitWithoutTakingAJob(t *testing.T) {
 	for i := range vmpalBreakerThreshold + 1 {
 		h := jobUserCreate(t, x, "runner-"+string(rune('a'+i)))
 		meta, _ := readMeta(string(h))
-		if err := syscall.Kill(meta.PID, syscall.SIGKILL); err != nil {
+		proc, err := os.FindProcess(meta.PID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := proc.Kill(); err != nil {
 			t.Fatal(err)
 		}
 		waitForPhase(t, x.b, h, PhaseFailed, 10*time.Second)
