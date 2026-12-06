@@ -36,8 +36,6 @@ const (
 	// the most one host takes, and the highest UID is 698.
 	jobUserMaxSlots    = 48
 	jobUserMaxCapacity = jobUserMaxSlots - 1
-	// jobUserUIDLimit is the top of the range nothing else may hold.
-	jobUserUIDLimit = 699
 	// jobUserShell is what a job's SHELL says. It is not the account's login
 	// shell, which is jobUserLoginShell: nobody can log in as a slot.
 	jobUserShell      = "/bin/zsh"
@@ -353,7 +351,13 @@ func parseJobUserIDs(out string) map[string]int {
 // would make already exist as something else. It never adopts a person's
 // account: a name of ours with another UID, or a UID of ours under another name,
 // is somebody else's, and wiping its home at the end of a job would destroy it.
-func checkJobUserAccounts(users, groups map[string]int) error {
+//
+// reach is how many slots the host uses: another account's UID is refused only
+// inside the UIDs those slots take (651 to 650+reach), so an account that lives
+// higher in the range, such as BrewMDM's, does not stop a small host. A host that
+// is later given more capacity meets the account then, and is refused then.
+// Removing the accounts uses a reach of 0, because it touches only zjNN.
+func checkJobUserAccounts(users, groups map[string]int, reach int) error {
 	names := make([]string, 0, len(users))
 	for name := range users {
 		names = append(names, name)
@@ -370,8 +374,10 @@ func checkJobUserAccounts(users, groups map[string]int) error {
 		switch {
 		case ours && uid != jobUserUID(n):
 			return fmt.Errorf("%w: an account named %s already exists with UID %d, and Zoomies would make it UID %d; rename or remove that account, because Zoomies wipes its job users' homes and will not adopt one it did not make", ErrBackendConfig, name, uid, jobUserUID(n))
-		case uid >= jobUserUIDBase && uid <= jobUserUIDLimit && !ours:
-			return fmt.Errorf("%w: UID %d belongs to the account %s, which Zoomies did not make; job users use UIDs %d to %d, so move that account to another UID", ErrBackendConfig, uid, name, jobUserUIDBase+1, jobUserUIDBase+jobUserMaxSlots)
+		case uid > jobUserUIDBase && uid <= jobUserUIDBase+reach && !ours:
+			return fmt.Errorf("%w: UID %d belongs to the account %s, which Zoomies did not make; this host's job users use UIDs %d to %d, so move that account to another UID or lower agent.capacity", ErrBackendConfig, uid, name, jobUserUIDBase+1, jobUserUIDBase+reach)
+		case uid == jobUserUIDBase && !ours:
+			return fmt.Errorf("%w: UID %d belongs to the account %s, which Zoomies did not make; move that account to another UID", ErrBackendConfig, uid, name)
 		}
 	}
 	gnames := make([]string, 0, len(groups))
@@ -407,7 +413,7 @@ func (u *jobUsers) ensureSlots(ctx context.Context) error {
 		return fmt.Errorf("listing the local groups: %w", err)
 	}
 	groups := parseJobUserIDs(out)
-	if err := checkJobUserAccounts(users, groups); err != nil {
+	if err := checkJobUserAccounts(users, groups, min(u.capacity+1, jobUserMaxSlots)); err != nil {
 		return err
 	}
 

@@ -54,7 +54,7 @@ func (u *jobUsers) removeAll(ctx context.Context) error {
 		return fmt.Errorf("listing the local groups: %w", err)
 	}
 	groups := parseJobUserIDs(out)
-	if err := checkJobUserAccounts(users, groups); err != nil {
+	if err := checkJobUserAccounts(users, groups, 0); err != nil {
 		return err
 	}
 

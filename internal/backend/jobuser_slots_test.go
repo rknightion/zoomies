@@ -39,6 +39,30 @@ func TestEnsureSlotsRefusesAUIDHeldByAnotherName(t *testing.T) {
 	}
 }
 
+func TestEnsureSlotsLeavesAnAccountAboveTheSlotsInUse(t *testing.T) {
+	// BrewMDM's service account sits at UID 656. Capacity 4 uses 651 to 655
+	// (one spare slot), so it is not in the way.
+	x := newJobUserFixture(t, 4)
+	x.f.users["brewmdm"] = 656
+	if err := x.u.ensureSlots(context.Background()); err != nil {
+		t.Fatalf("ensureSlots = %v; an account above the slots in use must not stop the agent", err)
+	}
+	if x.f.users["brewmdm"] != 656 {
+		t.Errorf("brewmdm moved to UID %d", x.f.users["brewmdm"])
+	}
+
+	// Capacity 5 would need UID 656: refused, naming the account and the way out.
+	y := newJobUserFixture(t, 5)
+	y.f.users["brewmdm"] = 656
+	err := y.u.ensureSlots(context.Background())
+	if err == nil || !errors.Is(err, ErrBackendConfig) || !strings.Contains(err.Error(), "brewmdm") || !strings.Contains(err.Error(), "agent.capacity") {
+		t.Fatalf("ensureSlots = %v; want a refusal naming brewmdm and agent.capacity", err)
+	}
+	if y.f.count("sysadminctl") != 0 {
+		t.Error("an account was made before the refusal")
+	}
+}
+
 func TestEnsureSlotsRefusesAGroupThatHasTheWrongGID(t *testing.T) {
 	for name, groups := range map[string]map[string]int{
 		"our group with another GID":      {jobUserGroup: 700},

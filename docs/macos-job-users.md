@@ -115,8 +115,8 @@ and the agent makes them when it starts. The accounts have the login shell
 `/usr/bin/false`, so nobody can log in as one, and an existing account with another
 shell is corrected (a job still gets `SHELL=/bin/zsh` in its environment). The agent
 refuses to start if an account called `zjNN` exists with another UID, primary group
-or home folder than `/Users/zjNN`, or is a member of `admin`, or if a UID from 651
-to 698 belongs to an account it did not make, so it never adopts a person's account.
+or home folder than `/Users/zjNN`, or is a member of `admin`, or if a UID this
+host's accounts take (651 to 651 plus `agent.capacity`) belongs to an account it did not make, so it never adopts a person's account. An account higher in the range, such as 656 on a host of capacity 4, is left alone, and raising the capacity into it is refused.
 The group is `_zjobs` (GID 650).
 
 The controller leaves the capacity of this host alone: it is sized by the accounts,
