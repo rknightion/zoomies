@@ -87,10 +87,11 @@ type HostView struct {
 	// HealthCheck is the last "Check now" asked of this host's agent, in memory
 	// only and omitted when there is nothing to say: no request, or one old
 	// enough that the page has no use for it.
-	HealthCheck *HostCheckView   `json:"health_check,omitempty"`
-	Doctor      *DoctorView      `json:"doctor,omitempty"`
-	Usage       *store.HostUsage `json:"usage,omitempty"`
-	UsageFresh  bool             `json:"usage_fresh"`
+	ImageHousekeeping *HostImageHousekeepingView `json:"image_housekeeping,omitempty"`
+	HealthCheck       *HostCheckView             `json:"health_check,omitempty"`
+	Doctor            *DoctorView                `json:"doctor,omitempty"`
+	Usage             *store.HostUsage           `json:"usage,omitempty"`
+	UsageFresh        bool                       `json:"usage_fresh"`
 	// DiskBound is true while the host has been waiting on its disk for a
 	// sustained stretch (I/O wait above 20% for ten minutes), the condition the
 	// in-memory scratch advice rests on. It is worked out here rather than
@@ -232,6 +233,10 @@ type HostView struct {
 	ReservedCPUs     float64 `json:"reserved_cpus,omitempty"`
 	ReservedMemoryMB int64   `json:"reserved_memory_mb,omitempty"`
 	ReservedKnown    bool    `json:"reserved_known"`
+	// StartsUnderPressure is how many runners this host may have starting at
+	// once while its CPU is under pressure (scheduler.starts_under_pressure), so
+	// a page that explains the rule says the figure the scheduler uses.
+	StartsUnderPressure int `json:"starts_under_pressure"`
 	// ResourcesKnown is whether this host has reported what machine it is at
 	// all. An agent too old to say is placed by slots alone, which is what
 	// keeps an upgrade from emptying a fleet -- and the page has to say so,
@@ -315,6 +320,7 @@ func (c *Controller) HostView(h *store.Host) HostView {
 		// answer about what counts.
 		Doctor:              doctorView(h.JudgedDoctor(c.Now())),
 		HealthCheck:         c.hostCheckView(h),
+		ImageHousekeeping:   c.imageHousekeepingView(h.ID),
 		ID:                  h.ID,
 		Name:                h.Name,
 		Address:             h.Address,
@@ -401,6 +407,7 @@ func (c *Controller) HostView(h *store.Host) HostView {
 	out.AllocatableMemoryMB = alloc.MemoryMB
 	out.AllocatableDiskMB = alloc.DiskMB
 	out.ResourcesKnown = alloc.CPUsKnown || alloc.MemoryKnown || alloc.DiskKnown
+	out.StartsUnderPressure = max(c.cfg().Scheduler.StartsUnderPressure, 1)
 	if res, ok := c.reservedOn(h.ID); ok {
 		out.ReservedCPUs = res.CPUs
 		out.ReservedMemoryMB = res.MemoryMB
@@ -1104,7 +1111,8 @@ func cpuResourceView(r *store.Runner, p *store.Pool, h *store.Host) *CPUResource
 		return nil
 	}
 	guaranteed := r.AllocatedCPUs
-	if p.DockerMode == store.DockerDinD && (r.AllocationSource == store.AllocationFromPool ||
+	p = p.AsCreated(r)
+	if p.DockerMode == store.DockerDinD && !p.Resources.SplitsTypedCPU() && (r.AllocationSource == store.AllocationFromPool ||
 		((r.AllocationSource == store.AllocationReduced || r.AllocationSource == store.AllocationHistory) && p.Resources.CPUs > 0)) {
 		// A fixed DinD allocation is per container and the host ledger charges
 		// both halves. An automatic allocation -- reduced or not -- is already
@@ -1520,6 +1528,9 @@ func PoolSizing(p *store.Pool) string {
 	if p.SizeFromProfile {
 		return SizingProfile
 	}
+	// Automatic, not CPUFromHost: a pool that types only its memory stays "fixed"
+	// here, because the editor turns "elastic" into an automatic draft and
+	// that sends no memory, so saving any other setting would drop the limit.
 	if p.Automatic() && p.CPUBurst.Enforces() {
 		return SizingElastic
 	}

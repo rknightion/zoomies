@@ -67,11 +67,13 @@ type pairSample struct {
 	halves  backend.PairHalves
 }
 
-// observePair records a busy runner's two halves. Only a runner sized from the
-// host counts, by its share or by its profile's standard size: a typed limit
-// goes to both containers in full, so there is no division to judge.
+// observePair records a busy runner's two halves. Only a runner whose size was
+// divided between the pair counts: one sized from the host, by its share or by
+// its profile's standard size, and one whose typed size was the pair's
+// (pair_size). Any other typed limit goes to both containers in full, so there
+// is no division to judge.
 func (c *Controller) observePair(r *store.Runner, st backend.Stats) {
-	if st.Halves == nil || !store.SizedByHost(r.AllocationSource) || st.SampledAt == nil {
+	if st.Halves == nil || !(store.SizedByHost(r.AllocationSource) || r.PairSized) || st.SampledAt == nil {
 		return
 	}
 	h := *st.Halves
@@ -456,6 +458,15 @@ func (c *Controller) daemonShareAdviceProblems(ctx context.Context, out *[]Probl
 			adv.CPU = nil
 		}
 		if adv.Memory != nil && !sameShare(adv.Memory.Current, p.Resources.DaemonMemoryPercent()) {
+			adv.Memory = nil
+		}
+		// A typed figure the pool has not made the pair's (pair_size) is given whole
+		// to both containers, so there is no division to move: a share proposed
+		// for it would change nothing.
+		if adv.CPU != nil && p.TypedCPUPerContainer() {
+			adv.CPU = nil
+		}
+		if adv.Memory != nil && p.TypedMemoryPerContainer() {
 			adv.Memory = nil
 		}
 		if adv.CPU == nil && adv.Memory == nil {

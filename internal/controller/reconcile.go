@@ -333,7 +333,10 @@ func (c *Controller) apply(ctx context.Context, snap scheduler.Snapshot, plan sc
 	// next pass, from a snapshot that has caught up.
 	withdrawals := 0
 	counts := make(map[string]*changes, len(plan.Pools))
-	for _, a := range plan.Actions {
+	// Pools admission turned away every create of this pass, and those it
+	// admitted one of: a pool is turned away only if it got none through.
+	deferredPools, admittedPools := map[string]bool{}, map[string]bool{}
+	for _, a := range turnedAwayFirst(plan.Actions, c.turnedAway) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -360,11 +363,14 @@ func (c *Controller) apply(ctx context.Context, snap scheduler.Snapshot, plan sc
 				continue
 			}
 			if err := c.createRunner(ctx, pool, hosts[a.HostID], a, queuedSince[pool.ID]); err != nil {
-				if !errors.Is(err, errRegistrationDeferred) {
+				if errors.Is(err, errRegistrationDeferred) {
+					deferredPools[a.PoolID] = true
+				} else {
 					c.log.Error("could not create a runner", "pool", pool.Name, "host", a.HostID, "reason", a.Reason, "error", err)
 				}
 				continue
 			}
+			admittedPools[a.PoolID] = true
 			n.created++
 		case scheduler.ActionDrain:
 			if withdrawals >= maxWithdrawalsPerPass {
@@ -388,6 +394,17 @@ func (c *Controller) apply(ctx context.Context, snap scheduler.Snapshot, plan sc
 			}
 		}
 	}
+	// A pool admission turned away and let nothing through is served first on
+	// the next pass, the longest turned away first; a pool let through, or with
+	// nothing to create, starts again. Rebuilt every pass rather than kept, so a
+	// pool that stops wanting runners is forgotten.
+	turned := make(map[string]int, len(deferredPools))
+	for id := range deferredPools {
+		if !admittedPools[id] {
+			turned[id] = c.turnedAway[id] + 1
+		}
+	}
+	c.turnedAway = turned
 	// Every pool's observation goes in together, after the loop: the fleet's
 	// size would otherwise be the number of writes a pass makes, each taking the
 	// writer for a transaction of its own (a quarter of a quiet pass at a
@@ -542,6 +559,10 @@ func (c *Controller) createRunner(ctx context.Context, pool *store.Pool, host *s
 		AllocatedMemoryMB: resources.MemoryMB,
 		AllocationSource:  source,
 		SizedForCPUs:      buildSizedCPUs(pool, host, resources.CPUs),
+		// Whether the typed size is divided between the pair: what the pool asks
+		// for, where the host's agent does it. An agent too old to divide gives
+		// each container the whole figure, and the row says what the runner holds.
+		PairSized: pool.DockerMode == store.DockerDinD && pool.Resources.PairSize && host.Supports(agent.FeaturePairSize),
 	}
 	if err := c.st.CreateRunner(ctx, r); err != nil {
 		return fmt.Errorf("creating the runner row for %s: %w", name, err)
@@ -637,6 +658,9 @@ func (c *Controller) finishCreateRunner(ctx context.Context, inst *store.Install
 		DaemonSharePercent:       pool.Resources.DaemonSharePercent,
 		DaemonCPUSharePercent:    pool.Resources.DaemonCPUSharePercent,
 		DaemonMemorySharePercent: pool.Resources.DaemonMemorySharePercent,
+		// What the row records: the pool's setting where this host's agent
+		// divides by it, so the pair holds what its host is charged for.
+		PairSize: r.PairSized,
 		// An organisation installation's target is the organisation, which is
 		// no repository at all; a pool under one names its cache's repository
 		// itself, and that is the identity the runner should carry.
@@ -989,7 +1013,7 @@ func (c *Controller) DrainRunner(ctx context.Context, runnerID, reason string, c
 		return nil, fmt.Errorf("%w: runner %s is already %s", store.ErrInvalidTransition, runnerID, r.State)
 	}
 	if r.State == store.RunnerBusy && !confirmed {
-		return nil, fmt.Errorf("%w: runner %s has five minutes to finish and is then stopped", ErrConfirmationRequired, r.Name)
+		return nil, fmt.Errorf("%w: runner %s has scheduler.drain_grace to finish its job and is then stopped", ErrConfirmationRequired, r.Name)
 	}
 	if reason == "" {
 		reason = "drained by an operator"
@@ -1011,7 +1035,7 @@ func (c *Controller) RemoveRunner(ctx context.Context, runnerID, reason string, 
 	}
 	if !force && r.State == store.RunnerBusy {
 		if !confirmed {
-			return nil, fmt.Errorf("%w: runner %s has five minutes to finish and is then stopped", ErrConfirmationRequired, r.Name)
+			return nil, fmt.Errorf("%w: runner %s has scheduler.drain_grace to finish its job and is then stopped", ErrConfirmationRequired, r.Name)
 		}
 		return c.drainRunner(ctx, r, reason+" (draining first so the running job finishes)", nil, false)
 	}
@@ -1043,6 +1067,12 @@ func (c *Controller) drainRunner(ctx context.Context, r *store.Runner, reason st
 	if !c.mayAct() {
 		return nil, errors.New("controller authority is paused; retry after recovery or lease renewal")
 	}
+	// Ephemeral runners too: a stop's SIGINT cancels the job, whichever kind holds it.
+	if !unlessBusy && r.State == store.RunnerBusy {
+		if updated, ok := c.drainAfterJob(ctx, r, reason, pool); ok {
+			return updated, nil
+		}
+	}
 	transition := c.st.TransitionRunner
 	if unlessBusy {
 		if err := c.withdrawRegistration(ctx, r, pool); err != nil {
@@ -1063,6 +1093,133 @@ func (c *Controller) drainRunner(ctx context.Context, r *store.Runner, reason st
 	})
 	c.log.Info("draining a runner", "runner", r.ID, "name", r.Name, "reason", reason)
 	return updated, nil
+}
+
+// drainAfterJob drains a busy runner without cutting its job.
+//
+// A stop cannot do it: the runner answers SIGINT by cancelling the job it is
+// running, and has no signal for "finish this job, then exit". GitHub will not
+// delete a registration that is running a job either. What it does is assign a
+// job only to a runner whose labels match it, so taking the runner's custom
+// labels off leaves it to finish the job it has and to be given no other. The
+// runner is marked to wait (store.Runner.DrainAfterJob), and
+// finishDrainsAfterJobs withdraws the registration and stops the container
+// once the job has ended, the way a drain of an idle runner does at once, or
+// stops it with its job once scheduler.drain_grace has passed.
+//
+// It reports false, having changed nothing, when the labels cannot be taken
+// off; the caller then drains the way it always has.
+func (c *Controller) drainAfterJob(ctx context.Context, r *store.Runner, reason string, pool *store.Pool) (*store.Runner, bool) {
+	if r.GitHubRunnerID == 0 {
+		return nil, false
+	}
+	if pool == nil {
+		p, err := c.st.GetPool(ctx, r.PoolID)
+		if err != nil {
+			return nil, false
+		}
+		pool = p
+	}
+	if IsDemoID(pool.InstallationID) || c.githubHeld(pool.InstallationID, c.Now()) {
+		return nil, false
+	}
+	inst, err := c.st.GetInstallation(ctx, pool.InstallationID)
+	if err != nil {
+		return nil, false
+	}
+	client, err := c.clients.get(ctx, inst)
+	if err != nil {
+		return nil, false
+	}
+	callCtx, cancel := context.WithTimeout(ctx, withdrawTimeout)
+	err = client.RemoveRunnerLabels(callCtx, r.GitHubRunnerID)
+	cancel()
+	c.observeGitHub(inst.ID, err)
+	if err != nil {
+		c.log.Warn("could not take a busy runner off GitHub's assignment; draining it the usual way",
+			"runner", r.ID, "name", r.Name, "error", err)
+		return nil, false
+	}
+	updated, err := c.st.TransitionRunner(ctx, r.ID, store.RunnerDraining, reason+"; it takes no new job, and stops when this one ends or the drain grace runs out")
+	if err != nil {
+		c.log.Warn("could not mark a runner draining after taking it off GitHub's assignment",
+			"runner", r.ID, "error", err)
+		return nil, false
+	}
+	if err := c.st.SetRunnerDrainAfterJob(ctx, r.ID, true); err != nil {
+		c.log.Warn("could not record that a draining runner waits for its job; draining it the usual way",
+			"runner", r.ID, "error", err)
+		c.enqueueLifecycle(ctx, r.HostID, agent.Task{
+			Kind: agent.TaskStopRunner, RunnerID: r.ID,
+			Backend: c.backendKind(ctx, r, pool), StopTimeout: agent.DefaultStopTimeout,
+		})
+		return updated, true
+	}
+	updated.DrainAfterJob = true
+	c.publishRunner(ctx, events.KindRunnerUpdated, updated)
+	c.log.Info("draining a runner once its job ends", "runner", r.ID, "name", r.Name, "reason", reason)
+	return updated, true
+}
+
+// finishDrainsAfterJobs stops the runners drainAfterJob left to finish their
+// job, once it has ended. Each has its registration withdrawn first, which
+// GitHub refuses while the runner is running a job; a refusal leaves it for the
+// next sweep. A job still running when the drain is as old as
+// scheduler.drain_grace is stopped with its runner, as every drain's job was
+// after five minutes: the bound is what lets a drained host empty rather than
+// wait on the longest job somebody started, and what changes is that the job
+// has that time to itself. A grace of zero waits for the job.
+func (c *Controller) finishDrainsAfterJobs(ctx context.Context) {
+	runners, err := c.st.RunnersDrainingAfterJob(ctx)
+	if err != nil {
+		c.log.Warn("could not list the runners draining after their job", "error", err)
+		return
+	}
+	for _, r := range runners {
+		if ctx.Err() != nil {
+			return
+		}
+		if r.CurrentJobID != "" {
+			grace := c.cfg().Scheduler.DrainGrace
+			if grace <= 0 || r.DrainingSince == nil {
+				continue
+			}
+			// GitHub can still hand the runner a job asking only for the default
+			// labels before its registration is withdrawn; that job gets a grace
+			// of its own rather than the old one's remainder.
+			since := *r.DrainingSince
+			if j, err := c.st.GetJob(ctx, r.CurrentJobID); err == nil && j.StartedAt != nil && j.StartedAt.After(since) {
+				since = *j.StartedAt
+			}
+			if c.Now().Sub(since) < grace {
+				continue
+			}
+			if err := c.st.SetRunnerDrainAfterJob(ctx, r.ID, false); err != nil {
+				c.log.Warn("could not record that a drained runner's wait is over", "runner", r.ID, "error", err)
+				continue
+			}
+			c.enqueueLifecycle(ctx, r.HostID, agent.Task{
+				Kind: agent.TaskStopRunner, RunnerID: r.ID,
+				Backend: c.backendKind(ctx, r, nil), StopTimeout: agent.DefaultStopTimeout,
+			})
+			c.log.Info("stopping a drained runner whose job outlasted the drain grace", "runner", r.ID, "name", r.Name, "grace", grace)
+			continue
+		}
+		if err := c.withdrawRegistration(ctx, r, nil); err != nil {
+			c.log.Debug("a drained runner's registration is not withdrawn yet; trying again on the next sweep",
+				"runner", r.ID, "error", err)
+			continue
+		}
+		if err := c.st.SetRunnerDrainAfterJob(ctx, r.ID, false); err != nil {
+			c.log.Warn("could not record that a drained runner's job has ended", "runner", r.ID, "error", err)
+			continue
+		}
+		c.enqueueLifecycle(ctx, r.HostID, agent.Task{
+			Kind: agent.TaskStopRunner, RunnerID: r.ID,
+			Backend: c.backendKind(ctx, r, nil), StopTimeout: agent.DefaultStopTimeout,
+		})
+		c.log.Info("stopping a drained runner whose job has ended", "runner", r.ID, "name", r.Name)
+	}
 }
 
 // withdrawRegistration takes a runner's registration off GitHub before the

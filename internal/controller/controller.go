@@ -199,8 +199,10 @@ type Controller struct {
 	// person and not retried at every observation.
 	conflictPublishFailures map[string]publishFailures
 	// hostChecks is the last request to each host to check itself; see host_check.go.
-	hostChecks hostChecks
-	relay      *logRelay
+	hostChecks              hostChecks
+	hostImageHousekeepingMu sync.Mutex
+	hostImageHousekeeping   map[string]hostImageHousekeeping
+	relay                   *logRelay
 	// toolchains is the latest workflow toolchain scan; see toolchains.go.
 	toolchains toolchainScans
 	// providers is what this build can build, and machines is everything the
@@ -317,6 +319,16 @@ type Controller struct {
 	// on a fleet whose webhooks are also broken the difference is every job.
 	lastPollAt    atomic.Int64
 	jobPollOffset atomic.Int64
+	// runningOffset rotates the check of jobs in progress, apart from
+	// jobPollOffset's rotation through every unfinished job.
+	runningOffset atomic.Int64
+	// idleQueuedOffset rotates the check of queued jobs that idle runners wait
+	// on, apart from the other two rotations.
+	idleQueuedOffset atomic.Int64
+	// lossyDiscoveryAt is when the poller last listed the queue of
+	// installations with fresh deliveries because some were being lost, as
+	// UnixNano; see discoverJobs.
+	lossyDiscoveryAt atomic.Int64
 	// fence is the recovery fence, read from the database at start and kept
 	// here so that a decision made ten times a minute is not ten database
 	// reads. It is a pointer so the zero value -- no fence -- costs nothing to
@@ -349,6 +361,10 @@ type Controller struct {
 	// is whether this is happening now, not whether it once did.
 	deferredMints map[string]int
 	deferredSince map[string]time.Time
+	// turnedAway is, per pool, how many passes in a row admission turned away
+	// every create it had and admitted none, so the next pass serves it first
+	// (turnedAwayFirst). Only apply reads or writes it, under reconcileMu.
+	turnedAway map[string]int
 
 	mu sync.Mutex
 	// lastPlan is the most recent scheduler decision, kept so that Problems
@@ -1197,13 +1213,14 @@ func (c *Controller) schedulerInterval() time.Duration {
 // policy converts the configured tunables into the scheduler's Policy.
 func (c *Controller) policy() scheduler.Policy {
 	return scheduler.Policy{
-		ScaleUpDelay:      c.cfg().Scheduler.ScaleUpDelay,
-		MaxRunnerLifetime: c.cfg().Scheduler.MaxRunnerLifetime,
-		ProvisionTimeout:  c.cfg().Scheduler.ProvisionTimeout,
-		DrainTimeout:      c.cfg().Scheduler.DrainTimeout,
-		MaxCreatesPerTick: c.cfg().Scheduler.MaxCreatesPerTick,
-		MaxRunners:        c.cfg().Limits.Runners,
-		Interval:          c.schedulerInterval(),
+		ScaleUpDelay:        c.cfg().Scheduler.ScaleUpDelay,
+		MaxRunnerLifetime:   c.cfg().Scheduler.MaxRunnerLifetime,
+		ProvisionTimeout:    c.cfg().Scheduler.ProvisionTimeout,
+		DrainTimeout:        c.cfg().Scheduler.DrainTimeout,
+		MaxCreatesPerTick:   c.cfg().Scheduler.MaxCreatesPerTick,
+		StartsUnderPressure: c.cfg().Scheduler.StartsUnderPressure,
+		MaxRunners:          c.cfg().Limits.Runners,
+		Interval:            c.schedulerInterval(),
 	}
 }
 
@@ -1411,6 +1428,9 @@ func (c *Controller) DeleteHostForgettingMachine(ctx context.Context, id, machin
 	}
 	c.queues.forget(id)
 	c.hostChecks.forget(id)
+	c.hostImageHousekeepingMu.Lock()
+	delete(c.hostImageHousekeeping, id)
+	c.hostImageHousekeepingMu.Unlock()
 	c.forgetHostUpdates(id)
 	c.dropMemoryState(id)
 	// The delete cancelled the host's open update, and a rollout that was

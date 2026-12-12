@@ -341,6 +341,7 @@ var publicSentences = map[string]string{
 	"pool.tmpfs_auto_on_disk":                       "Some runners keep their working files on disk because they are too small for memory to be worth using.",
 	"pool.tmpfs_suggested":                          "Jobs on some runners are slow and their machines have spare memory, so keeping working files in memory could speed them up.",
 	"pool.daemon_share_unsupported":                 "Some machines give a Docker-in-Docker runner's daemon half of its slot whatever the pool asks for, until their agent is upgraded.",
+	"pool.pair_size_unsupported":                    "Some machines give both containers of a Docker-in-Docker runner the pool's whole typed size, until their agent is upgraded.",
 	"pool.tmpfs_unsupported":                        "Some machines cannot keep runners' working files in memory, so those runners use disk as before.",
 	"provider.bootstrap_failed":                     "A newly rented machine failed to join the fleet.",
 	"provider.contract_unsupported":                 "The fleet cannot rent machines from one of its providers.",
@@ -382,6 +383,7 @@ var publicSentences = map[string]string{
 	"runners.cleanup_failed":                        "Some finished runners could not be cleaned up, which uses room new jobs need.",
 	"runners.failed":                                "Some runners failed, so jobs may wait while they are replaced.",
 	"runners.not_progressing":                       "Some runners are taking far longer to start than they should, so jobs are waiting.",
+	"webhook.failed":                                "Some of GitHub's notifications are being cut off before the controller finishes with them, so new jobs may be noticed late.",
 	"webhook.never_received":                        "The controller has never heard from GitHub directly, so new jobs are noticed late.",
 	"webhook.rejected":                              "GitHub's notifications are being refused because their signature does not verify, so new jobs are noticed late.",
 }

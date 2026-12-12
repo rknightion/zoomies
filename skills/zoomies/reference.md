@@ -256,7 +256,7 @@ Flags:
   --cpus=0                   CPU limit per runner; 0 leaves the size to the host, which gives each runner one slot's share of its machine
   --daemon-cpu-share=0       the daemon's share of a slot's CPU, 10 to 90, where it differs from --daemon-share; a build is CPU in the daemon, so this is usually the one to raise
   --daemon-memory-share=0    the daemon's share of a slot's memory, 10 to 90, where it differs from --daemon-share; the runner holds the checkout and any in-memory work folder, so this is often the one to lower
-  --daemon-share=0           for a --docker-mode dind pool sized by its host: the percentage of one slot given to the Docker daemon, for CPU and memory alike, 10 to 90; 0 is an even split
+  --daemon-share=0           for a --docker-mode dind pool sized by its host, or with --pair-size: the percentage of one slot given to the Docker daemon, for CPU and memory alike, 10 to 90; 0 is an even split
   --dind-image               the docker-in-docker sidecar image (default: the host's agent.dind_image, else docker:27-dind)
   --disk-gb=0                disk limit per runner, in GiB
   --docker-mode=none         none, dind or host-socket (host-socket gives jobs root on the host)
@@ -286,6 +286,7 @@ Flags:
   --os                       the distribution these runners need: ubuntu, debian, fedora or rocky. It picks the runner image and restricts placement to hosts that match
   --os-version               the release, e.g. 24.04
   --output=table             table, json or yaml
+  --pair-size                for a --docker-mode dind pool: make --cpus and --memory-mb the size of the runner and its Docker daemon together, divided by the daemon's share and charged once, where otherwise each container is given the whole figure and the host is charged twice
   --pids-limit=0             the container's pids cgroup limit (0 is no limit)
   --priority=0               scheduling priority; higher-priority pools receive create slots first
   --provider-selector        only let providers that match rent machines for this pool, e.g. site=garage or kind=proxmox; name and kind need no label; empty means any provider
@@ -341,7 +342,7 @@ Flags:
   --cpus=0                   CPU limit per runner; 0 leaves the size to the host, which gives each runner one slot's share of its machine
   --daemon-cpu-share=0       the daemon's share of a slot's CPU, 10 to 90, where it differs from --daemon-share; a build is CPU in the daemon, so this is usually the one to raise
   --daemon-memory-share=0    the daemon's share of a slot's memory, 10 to 90, where it differs from --daemon-share; the runner holds the checkout and any in-memory work folder, so this is often the one to lower
-  --daemon-share=0           for a --docker-mode dind pool sized by its host: the percentage of one slot given to the Docker daemon, for CPU and memory alike, 10 to 90; 0 is an even split
+  --daemon-share=0           for a --docker-mode dind pool sized by its host, or with --pair-size: the percentage of one slot given to the Docker daemon, for CPU and memory alike, 10 to 90; 0 is an even split
   --dind-image               the docker-in-docker sidecar image (default: the host's agent.dind_image, else docker:27-dind)
   --disk-gb=0                disk limit per runner, in GiB
   --docker-mode=none         none, dind or host-socket (host-socket gives jobs root on the host)
@@ -370,6 +371,7 @@ Flags:
   --os                       the distribution these runners need: ubuntu, debian, fedora or rocky. It picks the runner image and restricts placement to hosts that match
   --os-version               the release, e.g. 24.04
   --output=table             table, json or yaml
+  --pair-size                for a --docker-mode dind pool: make --cpus and --memory-mb the size of the runner and its Docker daemon together, divided by the daemon's share and charged once, where otherwise each container is given the whole figure and the host is charged twice
   --pids-limit=0             the container's pids cgroup limit (0 is no limit)
   --priority=0               scheduling priority; higher-priority pools receive create slots first
   --provider-selector        only let providers that match rent machines for this pool, e.g. site=garage or kind=proxmox; name and kind need no label; empty means any provider
@@ -542,7 +544,7 @@ Usage:
 Subcommands:
   list                               List runners, with filters
   get <runner-id>                    One runner in full, with its timeline
-  drain <runner-id>...               Stop taking work; a job still running is given five minutes
+  drain <runner-id>...               Stop taking work; a job still running is given scheduler.drain_grace
   delete <runner-id>...              Remove a runner and deregister it from GitHub
   logs <runner-id>                   The runner's output, optionally followed
 
@@ -602,10 +604,10 @@ Flags:
 
 #### zoomies runners drain
 
-Stop taking work; a job still running is given five minutes
+Stop taking work; a job still running is given scheduler.drain_grace
 
 ```text
-Ask runners to stop taking work and exit. A job still running is given five minutes to finish and the runner is then stopped, so draining a busy runner needs --yes.
+Ask runners to stop taking work and exit. A job still running is given scheduler.drain_grace (five minutes by default) to finish, and no other job meanwhile that asks for one of its pool's own labels; the runner is then stopped, so draining a busy runner needs --yes.
 
 Usage:
   zoomies runners drain <runner-id>...
@@ -616,7 +618,7 @@ Flags:
   --timeout=30s              how long to wait for one request
   --token                    an API token (or ZOOMIES_TOKEN)
   --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)
-  --yes                      accept that a busy runner's job is stopped if it is still running after five minutes
+  --yes                      accept that a busy runner's job is stopped if it is still running after scheduler.drain_grace
 
 Examples:
   zoomies runners drain run_k3f9qz2m
@@ -641,7 +643,7 @@ Flags:
   --timeout=30s              how long to wait for one request
   --token                    an API token (or ZOOMIES_TOKEN)
   --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)
-  --yes                      accept that a busy runner's job is stopped if it is still running after five minutes
+  --yes                      accept that a busy runner's job is stopped if it is still running after scheduler.drain_grace
 
 Examples:
   zoomies runners delete run_k3f9qz2m
@@ -1851,7 +1853,7 @@ Flags:
   --timeout=30s              how long to wait for one request
   --token                    an API token (or ZOOMIES_TOKEN)
   --url                      the controller, e.g. https://zoomies.example.com (or ZOOMIES_URL)
-  --yes                      accept that a busy runner's job is stopped if it is still running after five minutes
+  --yes                      accept that a busy runner's job is stopped if it is still running after scheduler.drain_grace
 
 Examples:
   zoomies hosts drain hst_k3f9qz2m
@@ -3796,6 +3798,30 @@ Examples:
   sudo zoomies tune --dry-run
   sudo zoomies tune --revert
   sudo zoomies tune --dedicated --only service.snapd
+```
+
+### zoomies housekeeping
+
+Review and remove old Docker release images on this host
+
+```text
+Review old Docker release images on this host, or remove them with explicit approval.
+
+Usage:
+  zoomies housekeeping --repository <image-repository> [--apply]
+
+Flags:
+  --apply                    remove eligible images after reviewing the preview and draining the host
+  --config                   local Zoomies configuration file
+  --docker-host              local Docker UNIX socket
+  --keep=2                   number of recent releases to retain per image variant (minimum 2)
+  --older-than=168h0m0s      minimum age since the image was built
+  --protect                  image tag, digest reference or image ID to retain (repeatable)
+  --repository               exact image repository, without a tag or digest
+
+Examples:
+  zoomies housekeeping --repository ghcr.io/eyupio/zoomies-runner-docker
+  zoomies housekeeping --repository ghcr.io/eyupio/zoomies-runner-docker --apply
 ```
 
 ### zoomies doctor

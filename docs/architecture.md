@@ -299,6 +299,13 @@ stands that installation down and carries on with the rest, because the quota is
 per installation and abandoning the sweep would let one organisation out of
 quota stop every other one from scaling.
 
+Arriving deliveries say webhooks work, not that every one does. GitHub gives a
+delivery up after ten seconds, and the job it announced is then known to nobody;
+with the rest still arriving, the installation would stay skipped and the job
+would wait for webhooks to go quiet, which on a busy fleet they never do. So
+while a delivery has been refused or has failed in the last five minutes, the
+poller lists the queue of every installation, at most once every two minutes.
+
 The poller's repository, run and job reads are conditional, as are the known-job
 and runner-registration reconciliation reads. Every sweep still asks GitHub, so
 there is no stale local answer, but an unchanged `304 Not Modified` response does
@@ -425,8 +432,14 @@ stateDiagram-v2
 * **idle** -- registered with GitHub, waiting for a job.
 * **busy** -- executing a job.
 * **draining** -- told to stop taking work and exit. A busy runner in
-  `draining` is given five minutes to finish the job it is on; if it takes
-  longer the runner is stopped and GitHub marks that job failed. That is what
+  `draining` is given `scheduler.drain_grace` (five minutes by default) to
+  finish the job it is on; if it takes longer the runner is stopped and
+  GitHub marks that job failed. It is taken off GitHub's assignment
+  meanwhile, by removing its labels, so it is given no other job that asks
+  for one of its pool's own labels, and it is stopped as soon as its job
+  ends. GitHub keeps `self-hosted`, the operating system
+  and the architecture on every runner, so a job that asks only for those can
+  still be given to it. That is what
   lets a drained host actually empty rather than waiting on the longest job
   somebody started, and it is why draining a busy runner asks first.
 * **removed** / **failed** -- terminal. A failed runner stays on the Runners

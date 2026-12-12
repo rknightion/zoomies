@@ -59,6 +59,11 @@ updates:
       # that; the minor and patch updates still arrive.
       - dependency-name: typescript
         update-types: ["version-update:semver-major"]
+      # prettier-plugin-svelte 4.2.0 lays out whitespace-sensitive tags
+      # differently, so `prettier --check` fails on 173 Svelte files. Take it
+      # together with a reformat of those files, in a change of its own.
+      - dependency-name: prettier-plugin-svelte
+        versions: [">4.1.1"]
 
   - package-ecosystem: docker
     directory: /deploy

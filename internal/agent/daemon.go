@@ -182,8 +182,9 @@ type Options struct {
 	// BootstrapCPUGrace preserves normal quotas before host-pressure reductions.
 	BootstrapCPUGrace time.Duration
 	// DockerBuildCacheMB targets unused host Docker builder cache; 0 disables it.
-	DockerBuildCacheMB int
-	Logger             *slog.Logger
+	DockerBuildCacheMB      int
+	DockerImageHousekeeping bool
+	Logger                  *slog.Logger
 	// Clock is injectable so tests do not have to sleep.
 	Clock func() time.Time
 	// RandomFloat64 supplies jitter draws; nil uses the concurrency-safe system source.
@@ -245,14 +246,15 @@ type Options struct {
 //
 // Everything it does is outbound. Nothing dials an agent.
 type Agent struct {
-	mutationsPaused atomic.Bool
-	boostRenewedAt  time.Time
-	usageSampler    machine.UsageSampler
-	opts            Options
-	log             *slog.Logger
-	tr              Transport
-	clock           func() time.Time
-	heartbtI        time.Duration
+	mutationsPaused   atomic.Bool
+	imageHousekeeping sync.Mutex
+	boostRenewedAt    time.Time
+	usageSampler      machine.UsageSampler
+	opts              Options
+	log               *slog.Logger
+	tr                Transport
+	clock             func() time.Time
+	heartbtI          time.Duration
 	// retention is Options.FinishedRetention: how long a finished runner's
 	// workload outlives its report before the reconciler deletes it.
 	retention time.Duration
@@ -274,8 +276,9 @@ type Agent struct {
 	// own. Such a create holds its turn until the sidecar's daemon answers,
 	// seconds on a busy host, and a runner that starts no daemon used to wait
 	// behind every one of them for a create that takes a fraction of that.
-	// Each lane still starts one runner at a time, so at most one daemon is
-	// initialising on the host.
+	// The other lane starts one runner at a time; this one as many as the
+	// controller's scheduler.starts_under_pressure says, one by default, so
+	// by default at most one daemon is initialising on the host.
 	dindStartup startupQueue
 	warmed      map[warmKey]warmResult
 	// fill runs tool cache fills one at a time: two pools' fills at once are
@@ -1060,6 +1063,10 @@ func (a *Agent) heartbeatLoop(ctx context.Context) error {
 }
 
 func (a *Agent) heartbeat(ctx context.Context) error {
+	return a.sendHeartbeat(ctx, nil)
+}
+
+func (a *Agent) sendHeartbeat(ctx context.Context, imageProtection *[]string) error {
 	hctx, cancel := context.WithTimeout(ctx, reportTimeout)
 	defer cancel()
 
@@ -1076,27 +1083,28 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	// disagree about a disk that is changing under them.
 	pause := a.diskPause()
 	resp, err := a.tr.Heartbeat(hctx, HeartbeatRequest{
-		Doctor:            a.latestDoctor(ctx),
-		Usage:             a.hostUsage(infos, cpus, memoryMB),
-		ProtocolVersion:   ProtocolVersion,
-		Features:          features,
-		Capacity:          a.opts.Capacity,
-		Version:           version.Version,
-		CPUs:              sentCPUs,
-		MemoryMB:          sentMemoryMB,
-		CPUMHz:            m.CPUMHz,
-		MemoryMTs:         m.MemoryMTs,
-		DiskKind:          m.DiskKind,
-		DiskTotalMB:       total,
-		DiskFreeMB:        free,
-		Backends:          a.diskBackends(infos, pause),
-		Runners:           runners,
-		Runtime:           a.runtimeReport(),
-		Update:            update,
-		UpdateUnsupported: string(a.updateUnsupported(features, infos)),
-		Caches:            a.opts.Backends.CacheStats(),
-		RegistryMirror:    a.opts.Backends.RegistryMirrorReport(),
-		DiskPause:         pause,
+		Doctor:                 a.latestDoctor(ctx),
+		Usage:                  a.hostUsage(infos, cpus, memoryMB),
+		ProtocolVersion:        ProtocolVersion,
+		Features:               features,
+		Capacity:               a.opts.Capacity,
+		Version:                version.Version,
+		CPUs:                   sentCPUs,
+		MemoryMB:               sentMemoryMB,
+		CPUMHz:                 m.CPUMHz,
+		MemoryMTs:              m.MemoryMTs,
+		DiskKind:               m.DiskKind,
+		DiskTotalMB:            total,
+		DiskFreeMB:             free,
+		Backends:               a.diskBackends(infos, pause),
+		Runners:                runners,
+		Runtime:                a.runtimeReport(),
+		Update:                 update,
+		UpdateUnsupported:      string(a.updateUnsupported(features, infos)),
+		Caches:                 a.opts.Backends.CacheStats(),
+		RegistryMirror:         a.opts.Backends.RegistryMirrorReport(),
+		DiskPause:              pause,
+		RequestImageProtection: imageProtection != nil,
 	})
 	if err != nil {
 		a.expireBoosts(ctx)
@@ -1119,6 +1127,9 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	// The beat carried every runner the agent tracks, so the controller now
 	// knows how each finished one ended, and its workload may go.
 	a.mutationsPaused.Store(resp.MutationsPaused)
+	if imageProtection != nil && resp.OK && !resp.MutationsPaused && !resp.Incompatible {
+		*imageProtection = resp.ImageProtection
+	}
 	if !resp.MutationsPaused && !resp.Incompatible {
 		a.opts.Backends.SetCachePolicies(resp.CachePolicies)
 	} else {
@@ -1180,6 +1191,10 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 		a.applyResourceDirectives(hctx, resp.Throttle, resp.ElasticCPU)
 		a.applyMemoryDirective(resp.ElasticMemory)
 	}
+
+	// Set on every beat, as the throttle is, so a changed setting reaches the
+	// lane without a restart and an agent that restarted picks it up again.
+	a.dindStartup.setWidth(resp.DinDStartsAtOnce)
 
 	if resp.ResyncRequested {
 		// The controller restarted and lost its cache, so re-probe rather than
@@ -1459,6 +1474,13 @@ func (a *Agent) dispatch(ctx context.Context, task Task) {
 			a.runLogTask(ctx, task)
 		}()
 		return
+	case TaskImageHousekeeping:
+		a.tasks.Add(1)
+		go func() {
+			defer a.tasks.Done()
+			a.handleImageHousekeeping(ctx, task)
+		}()
+		return
 	case TaskCheckHost:
 		// A check is neither lifecycle work nor a runner's: it must answer on a
 		// full or cordoned host alike, and in a capacity slot it would stop
@@ -1693,7 +1715,7 @@ func validateTask(task Task) error {
 		if len(task.Tools) == 0 {
 			return errors.New("fill_tool_cache task names no toolchains to fill")
 		}
-	case TaskCheckHost:
+	case TaskCheckHost, TaskImageHousekeeping:
 		// Nothing to check beyond the ID: it names no runner and carries no spec.
 	case TaskMergeConflict:
 		if task.MergeID == "" {
@@ -1917,9 +1939,11 @@ func (a *Agent) handleCreate(ctx context.Context, task Task, release func()) {
 	}
 	now := a.now()
 	resources := spec.Resources
-	if (kind == store.BackendDocker || kind == store.BackendPodman) && spec.DockerMode == store.DockerDinD && spec.ResourcesSource == store.AllocationFromHost {
+	if (kind == store.BackendDocker || kind == store.BackendPodman) && spec.DockerMode == store.DockerDinD {
 		// Match the per-container labels used after adoption. Keeping the
-		// whole slot here doubled both quotas when a throttle was restored.
+		// whole slot here doubled both quotas when a throttle was restored. A
+		// typed size is the runner's own half too: whole unless the pool made it
+		// the pair's (pair_size), and the runner's part where it did.
 		resources, _ = backend.PairLimits(spec)
 	}
 	handle = created.Handle
