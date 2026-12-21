@@ -440,7 +440,7 @@
     installation_id: 'ins_1',
     provider_id: 'prv_1',
     provider_name: 'Team provider',
-    model: 'claude-sonnet-5-5',
+    model: 'claude-sonnet-5-6',
     allow_workflows: false,
     running: 0,
     ...over,
