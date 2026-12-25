@@ -124,10 +124,26 @@ func NewOIDC(ctx context.Context, cfg config.OIDC, externalURL string) (*OIDCPro
 		redirect = strings.TrimRight(externalURL, "/") + OIDCCallbackPath
 	}
 
-	provider, err := oidc.NewProvider(ctx, strings.TrimRight(cfg.Issuer, "/"))
+	// The issuer keeps its trailing slash, if it has one: discovery
+	// compares it verbatim with the one the document advertises, and
+	// go-oidc trims the suffix itself when it builds the discovery URL.
+	issuer := strings.TrimSpace(cfg.Issuer)
+	provider, err := oidc.NewProvider(ctx, issuer)
+	var mismatch *oidc.IssuerMismatchError
+	if errors.As(err, &mismatch) && strings.TrimRight(mismatch.Discovered, "/") == strings.TrimRight(issuer, "/") {
+		// A trailing slash is the one difference an operator cannot see in
+		// the settings form, and an install that set one used to work, so
+		// take the provider's own spelling from the same discovery URL.
+		provider, err = oidc.NewProvider(ctx, mismatch.Discovered)
+	}
 	if err != nil {
+		if errors.As(err, &mismatch) {
+			// Not a discoveryError: the setting waits for a restart, so
+			// retrying with the same value could never succeed.
+			return nil, fmt.Errorf("the provider advertises its issuer as %q, but oidc.issuer is %q; set oidc.issuer to the provider's own spelling and restart: %w", mismatch.Discovered, mismatch.Provided, err)
+		}
 		return nil, &discoveryError{
-			msg:   fmt.Sprintf("could not read the OpenID configuration from %s: %v; check oidc.issuer and that this host can reach it", cfg.Issuer, err),
+			msg:   fmt.Sprintf("could not read the OpenID configuration from %s: %v; check oidc.issuer and that this host can reach it", issuer, err),
 			cause: err,
 		}
 	}
@@ -419,11 +435,11 @@ func (p *OIDCProvider) EnsureUser(ctx context.Context, st *store.Store, claims *
 		// account made ahead for them, and its role.
 		if claims.UsernameUnverified && !p.cfg.LinkByUsername {
 			return nil, fmt.Errorf("an account named %q already exists, and the identity provider has not verified that this sign-in owns that email address, so it was not linked; "+
-				"have the provider send email_verified, or an administrator can set oidc.link_by_username for the migration", username)
+				"have the provider send email_verified, or whoever runs this controller can set oidc.link_by_username for the migration", username)
 		}
 		if u.PasswordHash != "" && !p.cfg.LinkByUsername {
 			return nil, fmt.Errorf("an account named %q already exists and signs in with a password, so this single sign-on identity was not linked to it; "+
-				"an administrator can set oidc.link_by_username for the migration, or create an SSO account under another name", username)
+				"whoever runs this controller can set oidc.link_by_username for the migration, or create an SSO account under another name", username)
 		}
 		// An account with no password is not always one made for single
 		// sign-on: the one ZOOMIES_BOOTSTRAP_ADMIN makes has none either, and
@@ -438,7 +454,7 @@ func (p *OIDCProvider) EnsureUser(ctx context.Context, st *store.Store, claims *
 			}
 			if tokens > 0 {
 				return nil, fmt.Errorf("the account %q is used by API tokens and has never signed in with single sign-on, so this identity was not linked to it; "+
-					"an administrator can set oidc.link_by_username to link it, or create an SSO account under another name", username)
+					"whoever runs this controller can set oidc.link_by_username to link it, or create an SSO account under another name", username)
 			}
 		}
 		u.OIDCSubject = claims.Subject
@@ -448,7 +464,7 @@ func (p *OIDCProvider) EnsureUser(ctx context.Context, st *store.Store, claims *
 	}
 
 	if !allowSignup {
-		return nil, fmt.Errorf("no Zoomies account exists for %q; an administrator must create it first, or turn on oidc.allow_signup to create accounts on first sign-in", username)
+		return nil, fmt.Errorf("no Zoomies account exists for %q; an administrator must create it first, or whoever runs this controller can turn on oidc.allow_signup to create accounts on first sign-in", username)
 	}
 	role := claims.Role
 	if !role.Valid() {
