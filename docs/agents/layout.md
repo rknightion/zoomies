@@ -15,7 +15,7 @@ internal/scheduler  pure scaling decisions and label matching
 internal/updates    which release an update mode would take, and why; pure
 internal/updates/channel  the update folder: the service's side of the helper's files
 internal/github     App auth, JIT configs, webhooks, the fallback poller
-internal/backend    Docker, Podman and bare-process runner backends
+internal/backend    Docker, Podman, bare-process and macOS VM clone runner backends
 internal/auth       identity, RBAC, tokens, audit, OIDC
 internal/api        REST, SSE, metrics, and the embedded UI
 internal/provider   the infrastructure-provider contract, its fake, and Proxmox

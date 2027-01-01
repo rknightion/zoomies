@@ -27,7 +27,7 @@
 	<key>StandardErrorPath</key>
 	<string>{{xml .LogFile}}</string>
 	<key>ProcessType</key>
-	<string>Background</string>
+	<string>Standard</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>HOME</key>
@@ -35,6 +35,10 @@
 {{- if .Path}}
 		<key>PATH</key>
 		<string>{{xml .Path}}</string>
+{{- end}}
+{{- range .Env}}
+		<key>{{xml .Name}}</key>
+		<string>{{xml .Value}}</string>
 {{- end}}
 	</dict>
 </dict>
