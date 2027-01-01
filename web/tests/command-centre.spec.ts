@@ -9,6 +9,7 @@
  */
 import { expect, test, type Page } from '@playwright/test';
 import {
+  asVisitor,
   FIXTURE,
   goto,
   isFocused,
@@ -17,6 +18,7 @@ import {
   openSection,
   pageHeading,
   readThrough,
+  withoutTheStream,
 } from './support/fixtures';
 import { busyFleet } from './support/command';
 
@@ -37,7 +39,7 @@ test('the entry after Overview opens a page of its own, with no navigation aroun
   await navEntry(page, '/command').click();
   await expect(page).toHaveURL(/\/command$/);
   await expect(pageHeading(page, 'Command centre')).toBeVisible();
-  await expect(page).toHaveTitle('Command centre · Zoomies');
+  await expect(page).toHaveTitle(/^(\(\d+\) )?Command centre · Zoomies$/);
   // The keyboard lands on the page's own heading, as on every other page.
   expect(await isFocused(pageHeading(page, 'Command centre'))).toBe(true);
   await expect(page.getByRole('navigation')).toHaveCount(0);
@@ -153,6 +155,9 @@ test('Refresh in the bar fetches the fleet, both lists and the chart again, and 
   // A wall display is the page most likely to have been left open through a
   // laptop lid or a controller restart, so it owes an operator the same way to
   // settle whether it is current as every other page, in the same words.
+  // The stream coming up after the first load fetches the fleet once more, and a
+  // refresh pressed during that fetch joins it and asks for nothing of its own.
+  await withoutTheStream(page);
   const loaded = firstLoad(page);
   await goto(page, '/command', 'Command centre');
   await expect(page.getByTestId('command-lane').first()).toBeVisible();
@@ -177,6 +182,9 @@ test('Refresh in the bar fetches the fleet, both lists and the chart again, and 
 });
 
 test('R refreshes the page as the button does', async ({ page }) => {
+  // The stream coming up after the first load fetches the fleet once more, and a
+  // refresh pressed during that fetch joins it and asks for nothing of its own.
+  await withoutTheStream(page);
   const loaded = firstLoad(page);
   await goto(page, '/command', 'Command centre');
   await expect(page.getByTestId('command-lane').first()).toBeVisible();
@@ -252,7 +260,7 @@ test('the verdict is a heading of its own, with its sentence beside it', async (
   await goto(page, '/command', 'Command centre');
   const verdict = page.getByRole('heading', {
     level: 2,
-    name: /^(Not live|No hosts yet|Needs a look|Busy, with a queue|Busy and healthy|Quiet)\.$/,
+    name: /^(Not live|No hosts yet|Needs a look|Busy, with a queue|Busy and healthy|Busy|Quiet)\.$/,
   });
   await expect(verdict).toBeVisible();
 });
@@ -769,21 +777,7 @@ for (const style of ['classic', 'mission-control']) {
 test("a public view's visitor is told what the page is, without the shell's notice", async ({
   page,
 }) => {
-  await page.route('**/api/v1/meta', async (route) => {
-    const read = await readThrough(route);
-    if (!read) return;
-    read.body.auth_disabled = false;
-    read.body.bootstrap_required = false;
-    read.body.public_view = true;
-    await route.fulfill({ response: read.response, json: read.body });
-  });
-  await page.route('**/api/v1/auth/session', async (route) => {
-    const read = await readThrough(route);
-    if (!read) return;
-    read.body.role = 'viewer';
-    read.body.kind = 'public';
-    await route.fulfill({ response: read.response, json: read.body });
-  });
+  await asVisitor(page);
   await goto(page, '/command', 'Command centre');
   const note = page.getByRole('note');
   await expect(note).toContainText('Public, read-only view');

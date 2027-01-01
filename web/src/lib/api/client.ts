@@ -12,6 +12,7 @@
  */
 import { supportHint } from '$lib/errors';
 import { FrameParser, type ChatFrame } from './assistantStream';
+import { noteRead } from './reads';
 import type {
   Body,
   ErrorCode,
@@ -259,7 +260,11 @@ function defaultMessage(status: number): string {
 
 /** The low-level verbs. Prefer the named helpers below; these are the escape hatch. */
 export const api = {
-  get: <T>(path: string, options?: RequestOptions) => request<T>('GET', path, options),
+  get: <T>(path: string, options?: RequestOptions) => {
+    const read = request<T>('GET', path, options);
+    noteRead(read);
+    return read;
+  },
   post: <T>(path: string, options?: RequestOptions) => request<T>('POST', path, options),
   put: <T>(path: string, options?: RequestOptions) => request<T>('PUT', path, options),
   patch: <T>(path: string, options?: RequestOptions) => request<T>('PATCH', path, options),
@@ -282,11 +287,21 @@ export const getOwnPreferences = (signal?: AbortSignal) =>
 export const replaceOwnPreferences = (body: Body<'replaceOwnPreferences'>) =>
   api.put<Result<'replaceOwnPreferences'>>('/auth/preferences', { body });
 
+/** Says that this UI leaves forgetting a dismissal to the controller. A tab still
+ * running the one before it does not, and is answered so that it cannot. */
+const DISMISSALS_QUERY: Query<'getProblemDismissals'> = { controller_settles: true };
+
 export const getProblemDismissals = (signal?: AbortSignal) =>
-  api.get<Result<'getProblemDismissals'>>('/auth/problem-dismissals', { signal });
+  api.get<Result<'getProblemDismissals'>>('/auth/problem-dismissals', {
+    query: DISMISSALS_QUERY,
+    signal,
+  });
 
 export const patchProblemDismissals = (body: Body<'patchProblemDismissals'>) =>
-  api.patch<Result<'patchProblemDismissals'>>('/auth/problem-dismissals', { body });
+  api.patch<Result<'patchProblemDismissals'>>('/auth/problem-dismissals', {
+    query: DISMISSALS_QUERY,
+    body,
+  });
 
 /**
  * Sign in. A 200 is the identity; a 202 is a sign-in still waiting for its
@@ -496,6 +511,9 @@ export const runnerLogsDownloadUrl = (id: string) => `${BASE}/runners/${enc(id)}
  */
 export const listJobs = (query?: Query<'listJobs'>, signal?: AbortSignal) =>
   api.get<Omit<Result<'listJobs'>, 'items'> & { items?: Job[] }>('/jobs', { query, signal });
+
+export const getJob = (id: string, signal?: AbortSignal) =>
+  api.get<Job>(`/jobs/${enc(id)}`, { signal });
 
 export const getJobStats = (query?: Query<'getJobStats'>, signal?: AbortSignal) =>
   api.get<Result<'getJobStats'>>('/jobs/stats', { query, signal });

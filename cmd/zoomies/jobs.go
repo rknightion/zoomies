@@ -21,7 +21,7 @@ func runJobs(ctx context.Context, e *env, args []string) error {
 		{"why", "<job>", "Why this job failed, stalled or is waiting", runWhy},
 		{"pr-delay", "<job-id>", "Observed required-check delay for this job's PR head", jobsPRDelay},
 		{"advice", "", "What a workflow's runs-on could say better, from what its jobs used", jobsAdvice},
-		{"rerun", "<job-id>", "Ask GitHub to run this run's failed jobs again", jobsRerun},
+		{"rerun", "<job-id>", "Ask GitHub to run a failed job again", jobsRerun},
 		{"acknowledge", "<job-id>", "Mark a failed job as known, so the attention list stops asking", jobsAcknowledge},
 		{"reopen", "<job-id>", "Put an acknowledged failure back in front of whoever looks next", jobsReopen},
 	}, args)
@@ -50,7 +50,7 @@ func jobsList(ctx context.Context, e *env, args []string) error {
 	fs.Var(pools, "pool", "only jobs that ran in this pool (repeatable)")
 	fs.Var(states, "state", "waiting, queued, in_progress or completed (repeatable)")
 	fs.Var(conclusions, "conclusion", "success, failure, cancelled or skipped (repeatable)")
-	query := fs.String("q", "", "substring match on repository, workflow or job name")
+	query := fs.String("q", "", "substring match on repository, workflow, job name, runner or branch, or a whole run number, run ID or job ID")
 	since := fs.String("since", "", "only jobs queued since then: a duration like 24h, or an RFC 3339 timestamp")
 	until := fs.String("until", "", "only jobs queued before then")
 	unmatched := fs.Bool("unmatched", false, "only jobs no enabled pool claims; these will never run")
@@ -288,6 +288,10 @@ func jobsGet(ctx context.Context, e *env, args []string) error {
 	}
 	j.sanitise()
 
+	if j.Conclusion == "cancelled" && j.RunnerName == "" && j.HostID == "" {
+		// GitHub gives a job cancelled in the queue a start: the time it was queued.
+		j.StartedAt = nil
+	}
 	rows := [][2]string{
 		{"id", j.ID},
 		{"repo", j.Repo},
@@ -408,10 +412,10 @@ func attempt(n int) string {
 // jobsRerun is the remedy for a job the fleet broke, at the terminal.
 func jobsRerun(ctx context.Context, e *env, args []string) error {
 	fs := newFlagSet(e, "zoomies jobs rerun <job-id>",
-		"Ask GitHub to run the failed jobs of this job's workflow run again.\n\n"+
-			"GitHub has no job-level rerun, so this re-runs every failed job in the run,\n"+
-			"not only this one. Nothing local changes: the rerun arrives as a new run\n"+
-			"attempt through the ordinary webhook path.")
+		"Ask GitHub to run this failed job again, together with any job that needs it.\n\n"+
+			"A job recorded without a GitHub job ID re-runs every failed job in its run\n"+
+			"instead. Nothing local changes: the rerun arrives as a new run attempt\n"+
+			"through the ordinary webhook path.")
 	cf := registerClientFlags(fs, true)
 	fs.example("zoomies jobs rerun job_2fq8xk3m")
 	if err := fs.parse(args); err != nil {
@@ -437,7 +441,7 @@ func jobsRerun(ctx context.Context, e *env, args []string) error {
 	if p.structured() {
 		return p.emit(raw)
 	}
-	p.note(fmt.Sprintf("GitHub accepted the request; run %d will re-run its failed jobs.", out.RunID))
+	p.note(fmt.Sprintf("GitHub accepted the request; it arrives as a new attempt of run %d.", out.RunID))
 	if out.FaultDomain == "fleet" {
 		p.note("This job's failure was the fleet's rather than the workflow's.")
 	}

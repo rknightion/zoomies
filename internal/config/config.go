@@ -70,6 +70,11 @@ type Config struct {
 	// database or the environment, and therefore whether changing it here will
 	// survive a restart.
 	sources map[string]Source `yaml:"-"`
+
+	// beneath is the configuration as it was before the database went on top of
+	// it, kept by the first Rebuild. It is what a setting goes back to when its
+	// row is cleared, and it is read-only: every snapshot shares it.
+	beneath *Config `yaml:"-"`
 }
 
 // Bootstrap names the first identity a controller creates for itself when
@@ -1615,24 +1620,7 @@ func defaultCapacity() int {
 
 // StateDir is where the controller keeps its database and runner work areas.
 func StateDir() string {
-	if v := os.Getenv("ZOOMIES_STATE_DIR"); v != "" {
-		return v
-	}
-	if dir := windowsDir(); dir != "" {
-		return dir
-	}
-	if runtime.GOOS == "darwin" {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, "Library", "Application Support", "zoomies")
-		}
-	}
-	if os.Geteuid() == 0 {
-		return "/var/lib/zoomies"
-	}
-	if dir, err := os.UserConfigDir(); err == nil {
-		return filepath.Join(dir, "zoomies")
-	}
-	return ".zoomies"
+	return platformDir("ZOOMIES_STATE_DIR", "/var/lib/zoomies")
 }
 
 // SharedDir is the folder Zoomies keeps data on the host in that runners, and
@@ -1676,7 +1664,16 @@ func EnsureSharedDir() error {
 
 // ConfigDir is where zoomies.yaml and the encryption key live.
 func ConfigDir() string {
-	if v := os.Getenv("ZOOMIES_CONFIG_DIR"); v != "" {
+	return platformDir("ZOOMIES_CONFIG_DIR", "/etc/zoomies")
+}
+
+// platformDir picks the state or configuration directory for this machine:
+// the override variable if it is set, then the operating system's own place,
+// then rootDir when running as root on any other Unix, then the user's
+// configuration directory. Only a root install on such a Unix keeps
+// state and configuration apart; everywhere else they share one folder.
+func platformDir(override, rootDir string) string {
+	if v := os.Getenv(override); v != "" {
 		return v
 	}
 	if dir := windowsDir(); dir != "" {
@@ -1688,7 +1685,7 @@ func ConfigDir() string {
 		}
 	}
 	if os.Geteuid() == 0 {
-		return "/etc/zoomies"
+		return rootDir
 	}
 	if dir, err := os.UserConfigDir(); err == nil {
 		return filepath.Join(dir, "zoomies")
@@ -2234,6 +2231,9 @@ const backupRemoteEnvMax = 9
 // can hand over only the secret key of a bucket zoomies.yaml describes, or
 // describe the whole destination with no file at all.
 func (c *Config) applyRemoteEnv(lookup func(string) (string, bool)) error {
+	// Cloned because snapshots share the slice, and a copy being worked out for
+	// the settings page must not write into the one the controller is reading.
+	c.Backup.Remotes = slices.Clone(c.Backup.Remotes)
 	var errs []string
 	touched := false
 	for i := 1; i <= backupRemoteEnvMax; i++ {
@@ -2339,6 +2339,8 @@ func (c *Config) applyRemoteEnv(lookup func(string) (string, bool)) error {
 // and the API route all address a destination by, so every remote has to have
 // one whether or not an operator thought of it.
 func (c *Config) normalizeBackupRemotes() {
+	// Cloned for the reason applyRemoteEnv gives.
+	c.Backup.Remotes = slices.Clone(c.Backup.Remotes)
 	for i := range c.Backup.Remotes {
 		r := &c.Backup.Remotes[i]
 		r.Name = strings.ToLower(strings.TrimSpace(r.Name))

@@ -682,6 +682,23 @@ export async function signedInAs(
   );
 }
 
+/** Pretend the page was opened, on a public view, by somebody who is not signed in. */
+export async function asVisitor(page: Page): Promise<void> {
+  await page.route('**/api/v1/meta', async (route) => {
+    const read = await readThrough(route);
+    if (!read) return;
+    Object.assign(read.body, {
+      auth_disabled: false,
+      bootstrap_required: false,
+      public_view: true,
+    });
+    await route.fulfill({ response: read.response, json: read.body });
+  });
+  await page.route('**/api/v1/auth/session', (route) =>
+    route.fulfill({ json: { kind: 'public', id: 'public', name: 'Visitor', role: 'viewer' } }),
+  );
+}
+
 /** The page is no wider than its window, so nothing makes it scroll sideways. */
 export async function expectNoSidewaysScroll(page: Page, where: string): Promise<void> {
   const { scrollWidth, clientWidth } = await documentWidth(page);
@@ -799,4 +816,12 @@ export async function readThrough<T = any>(
  */
 export async function withoutTheStream(page: Page): Promise<void> {
   await page.route('**/api/v1/events*', (route) => route.abort('connectionfailed'));
+}
+
+/** Hide the tab from the page, or show it again: a headless browser calls every tab visible. */
+export async function see(page: Page, state: 'visible' | 'hidden'): Promise<void> {
+  await page.evaluate((next) => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => next });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, state);
 }

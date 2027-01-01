@@ -80,7 +80,7 @@
     <Ring {running} {busy} {slots} detail={() => ringTip(lanes, 'The running jobs')} />
 
     <div class="verdict" data-verdict={verdict.kind}>
-      <h2 id="command-verdict">{verdict.headline}</h2>
+      <h2 id="command-verdict" class={verdict.tone}>{verdict.headline}</h2>
       <!-- Announced when the headline changes, and only then: the sentence
            carries waits counted by the second, which a live region would
            read aloud every second. -->
@@ -97,8 +97,7 @@
             </a>
           {:else if part.opens === 'problems'}
             <button type="button" class="part {part.tone ?? ''}" onclick={openProblems}>
-              {#if part.tone === 'pending'}<Clock size={14} aria-hidden="true" />{/if}
-              {#if part.tone === 'danger'}<TriangleAlert size={14} aria-hidden="true" />{/if}
+              {#if part.tone}<TriangleAlert size={14} aria-hidden="true" />{/if}
               {part.text}
             </button>
           {:else}{part.text}{/if}
@@ -158,11 +157,10 @@
     letter-spacing: var(--z-tracking-tight);
     color: var(--z-text);
   }
-  [data-verdict='not-live'] h2,
-  [data-verdict='queue'] h2 {
+  h2.pending {
     color: var(--z-pending);
   }
-  [data-verdict='attention'] h2 {
+  h2.danger {
     color: var(--z-danger);
   }
   .sentence {
@@ -209,7 +207,7 @@
     min-width: 0;
     padding: var(--z-space-3);
     border: var(--z-border-width) solid var(--z-border);
-    border-radius: var(--z-radius-lg);
+    border-radius: var(--z-radius-xl);
     background: var(--z-surface);
     color: var(--z-text);
     text-decoration: none;
@@ -246,11 +244,15 @@
   }
   @media (max-width: 1180px) {
     .hero {
-      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
     }
-    .figures,
-    .chart {
-      grid-column: 1 / -1;
+    /* The sentence beside the ring, then the figures beside the chart: a row
+       each for the last two took the height the hosts are read in. */
+    .verdict {
+      grid-column: 2 / -1;
+    }
+    .figures {
+      grid-column: 1 / 3;
     }
   }
   @media (max-width: 768px) {
@@ -264,8 +266,13 @@
       height: var(--z-command-ring-phone);
     }
     .hero {
+      grid-template-columns: auto minmax(0, 1fr);
       gap: var(--z-space-4);
       padding: var(--z-space-4);
+    }
+    .figures,
+    .chart {
+      grid-column: 1 / -1;
     }
     .figure {
       padding: var(--z-space-2);

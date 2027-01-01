@@ -15,12 +15,7 @@
   import Tooltip from '$lib/components/Tooltip.svelte';
   import { readableJobName, readableJobText } from '$lib/jobs/name';
   import { CircleX, RotateCcw } from '@lucide/svelte';
-  import {
-    cancelJobWorkflow,
-    controlProvisioning,
-    listJobs,
-    rerunJobWorkflow,
-  } from '$lib/api/client';
+  import { cancelJobWorkflow, controlProvisioning, listJobs } from '$lib/api/client';
   import type { Job, WorkflowRun } from '$lib/api/types';
   import { events } from '$lib/api/sse';
   import { FrameLayer } from '$lib/frame-layer';
@@ -47,6 +42,10 @@
   import StateCell from '$lib/components/StateCell.svelte';
   import GitHubLink from '$lib/jobs/GitHubLink.svelte';
   import JobLabels from '$lib/jobs/JobLabels.svelte';
+  import RerunDialog from '$lib/jobs/RerunDialog.svelte';
+  import RunBars from './RunBars.svelte';
+  import { runBars } from './run-bars';
+  import { rerunLabel } from '$lib/jobs/rerun';
   import {
     jobProvisioningActions,
     provisioningActionLabel,
@@ -76,6 +75,10 @@
   let loading = $state(true);
   let error = $state<unknown>(null);
   let attempt = $state(0);
+
+  let now = $state(Date.now());
+  const chart = $derived(runBars(jobs, now));
+  const number = $derived(run.run_number || run.github_run_id);
 
   /** The most jobs one request may return: the API's own ceiling. */
   const PAGE = 500;
@@ -113,6 +116,7 @@
       .then((all) => {
         settled = true;
         jobs = layer.settle(mark, all, () => true);
+        now = Date.now();
       })
       .catch((err: unknown) => {
         if (!controller.signal.aborted) error = err;
@@ -130,8 +134,11 @@
       layer.note(job);
       const index = jobs.findIndex((known) => known.id === job.id);
       jobs = index >= 0 ? jobs.map((known, i) => (i === index ? job : known)) : [...jobs, job];
+      // Later than the clock's last tick, or a job that has just started has run for nothing.
+      now = Date.now();
     }),
   );
+  $effect(() => events.subscribe('resync', () => (attempt += 1)));
 
   /** The one phrase there is room for on a job that went wrong: see the Jobs page. */
   function failedAt(job: Job): string {
@@ -190,7 +197,8 @@
   let cancelTarget = $state<Job | null>(null);
   let cancelOpen = $state(false);
   let forceCancel = $state(false);
-  let rerunningId = $state<string | null>(null);
+  let rerunTarget = $state<Job | null>(null);
+  let rerunOpen = $state(false);
 
   function askCancel(job: Job): void {
     cancelTarget = job;
@@ -214,31 +222,20 @@
     }
   }
 
-  async function rerun(job: Job): Promise<void> {
-    if (!job.id || rerunningId) return;
-    rerunningId = job.id;
-    try {
-      await rerunJobWorkflow(job.id);
-      toasts.success(
-        'Re-run requested',
-        "GitHub is running this run's failed jobs again. They arrive as a new run attempt.",
-      );
-    } catch (cause) {
-      toasts.fromError(cause, 'GitHub did not accept the re-run');
-    } finally {
-      rerunningId = null;
-    }
+  function askRerun(job: Job): void {
+    rerunTarget = job;
+    rerunOpen = true;
   }
 
   /**
    * Run now, Pause and Resume for the job alone, in the Queue page's own
    * words and through its own endpoint, and then cancel and re-run, the same
-   * two the JobDrawer's footer offers, reached without opening the drawer
-   * first. The first three are the job's -- demand is raised per job -- and
-   * the last two are run-scoped: GitHub has no cancel or re-run that touches
-   * only one job, and the button's label says whose run it takes, the same
-   * way JobDrawer's does. Removal is left to the Queue page, whose Removed
-   * view is where a removed job is found again.
+   * two the JobDrawer offers, reached without opening the drawer first. Cancel
+   * is run-scoped, because GitHub cannot cancel one job, and its label says
+   * so. A re-run is the job and whatever needs it, or the run's failures for a
+   * job recorded without GitHub's ID, and its label says which. Removal is left
+   * to the Queue page, whose Removed view is where a removed job is found
+   * again.
    */
   function rowActions(job: Job): RowAction[] {
     const out: RowAction[] = canOperate
@@ -265,7 +262,7 @@
       const failed = finished && jobFailed(job);
       out.push({
         id: 'rerun',
-        label: "Re-run workflow's failed jobs",
+        label: rerunLabel(job),
         icon: RotateCcw,
         disabled: !failed,
         reason: !finished
@@ -273,7 +270,7 @@
           : !failed
             ? 'This job did not fail.'
             : undefined,
-        onSelect: () => void rerun(job),
+        onSelect: () => askRerun(job),
       });
     }
     return out;
@@ -288,7 +285,15 @@
   {:else if jobs.length === 0}
     <p class="quiet">GitHub has reported no jobs for this run yet.</p>
   {:else}
-    <table class="jobs" aria-label="Jobs in run #{run.run_number || run.github_run_id}">
+    <RunBars
+      {chart}
+      label={reran
+        ? `Time in attempt ${run.run_attempt} of run #${number}`
+        : `Time in run #${number}`}
+      {onopen}
+      ontick={(at) => (now = at)}
+    />
+    <table class="jobs" aria-label="Jobs in run #{number}">
       <thead>
         <tr>
           <th scope="col">State</th>
@@ -297,8 +302,11 @@
           <th scope="col">Pool</th>
           <th scope="col">Runner</th>
           <th scope="col">Failed at</th>
-          <th scope="col" class="end">Queue wait</th>
-          <th scope="col" class="end">Duration</th>
+          {#if chart.earlier > 0}
+            <!-- The bars give both for the latest attempt. -->
+            <th scope="col" class="end">Queue wait</th>
+            <th scope="col" class="end">Duration</th>
+          {/if}
           <th scope="col" class="end"><span class="sr-only">On GitHub</span></th>
           {#if canOperate}
             <th scope="col" class="end"><span class="sr-only">Actions</span></th>
@@ -359,22 +367,24 @@
                 <span class="quiet">{NO_VALUE}</span>
               {/if}
             </td>
-            <td data-label="Queue wait" class="end">
-              {#if job.state === 'queued' && !job.started_at}
-                <span class="waiting"><Duration from={job.queued_at} live /> so far</span>
-              {:else}
-                {formatDuration(job.queue_wait_ms)}
-              {/if}
-            </td>
-            <td data-label="Duration" class="end">
-              {#if job.state === 'in_progress' && job.started_at}
-                <span class="waiting"><Duration from={job.started_at} live /> so far</span>
-              {:else if job.duration_ms}
-                {formatDuration(job.duration_ms)}
-              {:else}
-                <span class="quiet">{NO_VALUE}</span>
-              {/if}
-            </td>
+            {#if chart.earlier > 0}
+              <td data-label="Queue wait" class="end">
+                {#if job.state === 'queued' && !job.started_at}
+                  <span class="waiting"><Duration from={job.queued_at} live /> so far</span>
+                {:else}
+                  {formatDuration(job.queue_wait_ms)}
+                {/if}
+              </td>
+              <td data-label="Duration" class="end">
+                {#if job.state === 'in_progress' && job.started_at}
+                  <span class="waiting"><Duration from={job.started_at} live /> so far</span>
+                {:else if job.duration_ms}
+                  {formatDuration(job.duration_ms)}
+                {:else}
+                  <span class="quiet">{NO_VALUE}</span>
+                {/if}
+              </td>
+            {/if}
             <td data-label="On GitHub" class="end">
               <GitHubLink
                 href={job.html_url}
@@ -403,7 +413,7 @@
   name={readableJobText(provisioning?.job.job_name) || 'this job'}
   description={`${provisioning?.job.repo ?? ''} / ${readableJobText(provisioning?.job.job_name) || 'this job'}. ${provisioningDescription(provisioning?.action)}`}
   consequences={[
-    'Only this job\u2019s provisioning demand changes. Its siblings in the run, existing runners and GitHub\u2019s view of the job are unaffected.',
+    'Only this job\u2019s queued demand changes. Its siblings in the run, existing runners and GitHub\u2019s view of the job are unaffected.',
     'If the job starts or finishes before this reaches the server, nothing changes and the refusal is reported.',
   ]}
   confirmLabel={provisioningActionLabel(provisioning?.action)}
@@ -429,6 +439,8 @@
     description="Use this only if GitHub leaves an ordinary cancellation stuck. It bypasses conditions that would otherwise keep the run alive."
   />
 </ConfirmDialog>
+
+<RerunDialog bind:open={rerunOpen} job={rerunTarget} />
 
 <style>
   .run-jobs {
@@ -522,13 +534,14 @@
     }
     tr {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       column-gap: var(--z-space-4);
       padding: var(--z-space-2) 0;
       border-top: var(--z-border-width) solid var(--z-border);
     }
     td {
       display: flex;
+      flex-wrap: wrap;
       align-items: baseline;
       justify-content: space-between;
       gap: var(--z-space-3);
@@ -538,7 +551,8 @@
     }
     td[data-label='Labels'],
     td[data-label='Failed at'],
-    td[data-label='On GitHub'] {
+    td[data-label='On GitHub'],
+    td[data-label='Actions'] {
       grid-column: 1 / -1;
     }
     td.empty {
@@ -563,6 +577,10 @@
     td > .quiet {
       min-width: 0;
       overflow-wrap: anywhere;
+    }
+    /* A value too wide for the line its label is on takes the next, still at the right. */
+    td > :global(*) {
+      margin-inline-start: auto;
     }
   }
 </style>

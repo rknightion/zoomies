@@ -6,22 +6,23 @@
   then the job's build output. Runner diagnostics have their own view, because
   worker debug messages do not explain a workflow's progress.
 
-  Nothing here polls. The detail arrives once, and after that the runner's own
-  SSE updates are merged into it, so the badge, the job and the resource figures
-  move on their own. The timeline is refetched when, and only when, the state
-  actually changes.
+  Nothing here polls. The detail arrives once, and again if the stream says some
+  updates were missed; after that the runner's own SSE updates are merged into
+  it, so the badge, the job and the resource figures move on their own. The
+  timeline is refetched when, and only when, the state actually changes.
 -->
 <script lang="ts">
   import AskEli from '$lib/assistant/AskEli.svelte';
-  import RunnerInsights from '$lib/insights/RunnerInsights.svelte';
   import { CircleSlash, ExternalLink, TriangleAlert, Trash2, Unplug } from '@lucide/svelte';
+  import { formatAbsolute } from '$lib/format';
   import { ApiError, getRunner, getRunnerTimeline } from '$lib/api/client';
   import { events } from '$lib/api/sse';
-  import type { RunnerDetail, TimelineEntry } from '$lib/api/types';
+  import type { Job, Runner, RunnerDetail, TimelineEntry } from '$lib/api/types';
   import { faultLabel } from '$lib/faults';
   import { router } from '$lib/router';
   import { fleet } from '$lib/state/fleet.svelte';
   import { session } from '$lib/state/session.svelte';
+  import { viewport } from '$lib/state/viewport.svelte';
   import Button from '$lib/components/Button.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import ErrorState from '$lib/components/ErrorState.svelte';
@@ -31,6 +32,7 @@
   import LogViewer from '$lib/logs/LogViewer.svelte';
   import JobSteps from '$lib/jobs/JobSteps.svelte';
   import RunnerConfirm from '$lib/runners/RunnerConfirm.svelte';
+  import { AFTER_GRACE } from '$lib/runners/grace';
   import RunnerFacts from '$lib/runners/RunnerFacts.svelte';
   import MemoryBadgeCard from '$lib/runners/MemoryBadgeCard.svelte';
   import RunnerMemoryBadges from '$lib/runners/RunnerMemoryBadges.svelte';
@@ -44,31 +46,70 @@
   const id = $derived(router.params.id ?? '');
   const canOperate = $derived(session.can('operator'));
 
+  /**
+   * The output is what a phone opens this page for, so it comes first there. Moved
+   * in the page rather than in CSS, so that Tab goes the same way, and it is the
+   * facts that move: the log goes on being the one that is open and part read.
+   */
+  function outputFirstOnPhone(body: HTMLElement): void {
+    const facts = body.querySelector(':scope > .layout')!;
+    if (viewport.phone) body.append(facts);
+    else body.prepend(facts);
+  }
+
   let runner = $state<RunnerDetail | null>(null);
   let timeline = $state<TimelineEntry[]>([]);
   let loading = $state(true);
   let error = $state<unknown>(null);
   let gone = $state(false);
   let diagnosticsOpen = $state(false);
+  /**
+   * The log that has been put on the page. It stays until the page is left, or
+   * the diagnostics are closed, whatever the controller says next: by then it
+   * may be the only copy.
+   */
+  let shownLog = $state<'' | 'build' | 'diagnostics'>('');
   /** Which runner and state the timeline on screen belongs to. */
   let timelineFor = '';
   /** Which runner the page is showing, so moving to another one starts clean. */
   let showing = '';
+  /** Ends every read for a runner once the page has moved on to another. */
+  let page = new AbortController();
 
   /* -- loading --------------------------------------------------------------- */
 
+  /** What the stream said while a read was in flight, which is newer than its answer. */
+  let since: { row?: Runner; job?: Job } = {};
+
+  /** A frame is the runner's whole view, and a view leaves out what a runner has
+      none of: spreading it over the page's copy would keep a loan, or a list of
+      folders, that the runner no longer has -- the card for a valve that was
+      switched off would stay until the page was reloaded. */
+  function overlay(detail: RunnerDetail, row: Runner): RunnerDetail {
+    const { memory_resource: _memory, scratch: _scratch, ...kept } = detail;
+    return { ...kept, ...row };
+  }
+
   async function load(runnerId: string, signal: AbortSignal): Promise<void> {
     loading = true;
+    since = {};
     try {
-      const detail = await getRunner(runnerId, signal);
+      let detail = await getRunner(runnerId, signal);
       if (signal.aborted) return;
+      // From the answer and not the frame laid over it: the timeline is as old
+      // as the answer, and is read again if the state has moved on.
+      timelineFor = `${runnerId}:${detail.state ?? ''}`;
+      if (since.row) detail = overlay(detail, since.row);
+      if (since.job && since.job.id === detail.current_job_id) detail.current_job = since.job;
       runner = detail;
       timeline = detail.timeline ?? [];
-      timelineFor = `${runnerId}:${detail.state ?? ''}`;
       error = null;
     } catch (cause) {
-      if (cause instanceof DOMException && cause.name === 'AbortError') return;
-      error = cause;
+      if (signal.aborted) return;
+      // What is on the page may be the last copy of a finished runner's log, so
+      // a later read that fails never takes the page away.
+      if (!runner) error = cause;
+      else if (cause instanceof ApiError && cause.isNotFound) gone = true;
     } finally {
       if (!signal.aborted) loading = false;
     }
@@ -84,8 +125,10 @@
       runner = null;
       timeline = [];
       diagnosticsOpen = false;
+      shownLog = '';
     }
     const controller = new AbortController();
+    page = controller;
     gone = false;
     void load(runnerId, controller.signal);
     return () => controller.abort();
@@ -100,12 +143,8 @@
     const stop = [
       events.subscribe(['runner.created', 'runner.updated'], (row) => {
         if (row.id !== runnerId || !runner) return;
-        // A frame is the runner's whole view, and a view leaves out what a runner
-        // has none of: spreading it over the page's copy would keep a loan, or a
-        // list of folders, that the runner no longer has -- the card for a valve
-        // that was switched off would stay until the page was reloaded.
-        const { memory_resource: _memory, scratch: _scratch, ...kept } = runner;
-        runner = { ...kept, ...row };
+        since.row = row;
+        runner = overlay(runner, row);
       }),
       events.subscribe('runner.deleted', (payload) => {
         if (payload.id === runnerId) gone = true;
@@ -114,8 +153,10 @@
       // through the job's own events.
       events.subscribe('job.updated', (job) => {
         if (!runner || job.id !== runner.current_job_id) return;
+        since.job = job;
         runner = { ...runner, current_job: job };
       }),
+      events.subscribe('resync', () => void refreshPage()),
     ];
     return () => {
       for (const off of stop) off();
@@ -156,7 +197,21 @@
   const terminal = $derived(liveState === 'removed' || liveState === 'failed');
   const hasBuild = $derived(Boolean(runner?.current_job) || liveState === 'busy');
   const running = $derived(!runner?.finished_at);
-  const failureMessage = $derived(liveState === 'failed' ? (runner?.message ?? '') : '');
+  $effect(() => {
+    const readable = runner !== null && runner.logs_available !== false;
+    if (shownLog === 'build') return;
+    if (hasBuild && readable) shownLog = 'build';
+    else if (!diagnosticsOpen) shownLog = '';
+    else if (readable) shownLog = 'diagnostics';
+  });
+  // A failed runner is tidied away after ten minutes and its page lives on, so
+  // the reason is shown for as long as the row carries a fault, not for as long
+  // as the state says Failed.
+  const failureMessage = $derived(
+    liveState === 'failed' || (liveState === 'removed' && runner?.fault_kind)
+      ? (runner?.message ?? '')
+      : '',
+  );
   // What the memory valve has done and which folders are in memory, as the same
   // cards the badges open, so the page says what the tooltip says.
   const memoryCards = $derived(runner ? memoryBadges(runner, { quiet: true }) : []);
@@ -202,7 +257,7 @@
   const targets = $derived(runner ? [runner] : []);
 
   /**
-   * Deleting takes the runner away from under this page, so there is nothing
+   * Removing takes the runner away from under this page, so there is nothing
    * left here to look at -- back to wherever the operator came from, the
    * runners grid if this page was opened directly. Draining leaves the runner
    * in place, still working, so that stays on the page.
@@ -214,12 +269,12 @@
   /**
    * Fetch this runner again. The detail response carries the host, the pool and
    * the timeline with it, so one request answers for the whole page -- and for
-   * a runner that has gone since, the 404 is the honest answer to "is it still
-   * there?", which is usually why somebody pressed it.
+   * a runner that has gone since, the page says it has been removed, which is
+   * usually what somebody pressed it to find out.
    */
   function refreshPage(): Promise<void> {
     if (id === '') return Promise.resolve();
-    return load(id, new AbortController().signal);
+    return load(id, page.signal);
   }
 </script>
 
@@ -255,17 +310,17 @@
       variant="secondary"
       icon={CircleSlash}
       disabled={terminal || liveState === 'draining'}
-      help="Finish the current job, then exit. Nothing is interrupted."
+      help="Take no new work and exit. A job it is running has the drain grace to finish first."
       reason={terminal
         ? 'This runner has already finished, so there is nothing to drain.'
         : liveState === 'draining'
-          ? 'This runner is already draining. It leaves when its job ends.'
+          ? `This runner is already draining. ${AFTER_GRACE}`
           : undefined}
       onclick={() => ask('drain')}
     >
       Drain
     </Button>
-    <Button variant="danger" icon={Trash2} onclick={() => ask('delete')}>Delete</Button>
+    <Button variant="danger" icon={Trash2} onclick={() => ask('delete')}>Remove</Button>
   {/if}
   {#if runner}
     <AskEli
@@ -280,7 +335,7 @@
           Failure: failureMessage || runner.message,
         },
         question:
-          liveState === 'failed'
+          failureMessage !== ''
             ? 'Help me diagnose this runner failure and plan a safe recovery.'
             : 'Explain this runner state and what I should check next.',
       }}
@@ -340,16 +395,87 @@
   </p>
 {/if}
 
+{#snippet output()}
+  {#if runner}
+    <div class="output">
+      <Panel title="Job output" description="Build output streamed live from this runner.">
+        {#snippet actions()}
+          {#if runner?.current_job?.html_url}
+            <Button href={runner.current_job.html_url} newTab iconAfter={ExternalLink}
+              >Open on GitHub</Button
+            >
+          {/if}
+        {/snippet}
+        <div class="job-output">
+          {#if runner.current_job}
+            {#if (runner.current_job.steps ?? []).length > 0}
+              <details class="steps-summary">
+                <summary>Step summary</summary>
+                <JobSteps
+                  steps={runner.current_job.steps ?? []}
+                  failedStep={runner.current_job.failed_step ?? null}
+                  running={runner.current_job.state === 'in_progress'}
+                />
+              </details>
+            {:else}
+              <p>GitHub has not reported any steps yet.</p>
+            {/if}
+            {#if !runner.current_job.html_url}<p>
+                GitHub has not supplied an output link for this job yet.
+              </p>{/if}
+          {:else}
+            <p>{noJobDescription}</p>
+            {#if terminal}<div><Button href="/workflows">View workflows</Button></div>{/if}
+          {/if}
+          {#if hasBuild || shownLog === 'build'}
+            {#if runner.logs_available === false && shownLog !== 'build'}
+              <EmptyState
+                icon={Unplug}
+                title="Live output is unavailable"
+                description={logsReason}
+              />
+            {:else}
+              {#key id}<div class="log-frame">
+                  <LogViewer runnerId={id} runnerName={runner.name} buildOutput />
+                </div>{/key}
+            {/if}
+          {/if}
+        </div>
+      </Panel>
+      {#if !hasBuild && shownLog !== 'build'}
+        <details class="diagnostics" bind:open={diagnosticsOpen}>
+          <summary>Runner diagnostics</summary>
+          <p class="diagnostics-note">
+            Raw startup, registration and worker messages for troubleshooting this runner. Workflow
+            step output is available on GitHub.
+          </p>
+          {#if diagnosticsOpen && runner.logs_available === false && shownLog !== 'diagnostics'}
+            <div class="unavailable">
+              <EmptyState
+                icon={Unplug}
+                title="The log cannot be read right now"
+                description={logsReason}
+              >
+                {#if liveState !== 'removed'}<Button variant="secondary" href="/hosts"
+                    >Check the hosts</Button
+                  >{/if}
+              </EmptyState>
+            </div>
+          {:else if diagnosticsOpen}
+            {#key id}<div class="log-frame">
+                <LogViewer runnerId={id} runnerName={runner.name} />
+              </div>{/key}
+          {/if}
+        </details>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 {#if error}
-  <ErrorState
-    {error}
-    title="That runner could not be loaded"
-    onretry={() => {
-      const controller = new AbortController();
-      void load(id, controller.signal);
-    }}
-  />
+  <ErrorState {error} title="That runner could not be loaded" onretry={() => void refreshPage()} />
 {:else if loading && !runner}
+  {#if viewport.phone}<div class="log-skeleton"><Skeleton height="24rem" /></div>{/if}
   <div class="layout" aria-busy="true">
     <div class="column">
       <Skeleton height="8rem" />
@@ -360,158 +486,91 @@
       <Skeleton height="18rem" />
     </div>
   </div>
-  <div class="log-skeleton"><Skeleton height="24rem" /></div>
+  {#if !viewport.phone}<div class="log-skeleton"><Skeleton height="24rem" /></div>{/if}
   <span class="sr-only">Loading this runner</span>
 {:else if runner}
-  <div class="layout">
-    <div class="column">
-      <Panel
-        title="Current job"
-        description="What this runner is working on right now, and the run it belongs to."
-      >
-        <RunnerJob job={runner.current_job} idle={liveState === 'idle' || liveState === 'busy'} />
-      </Panel>
+  <div {@attach outputFirstOnPhone}>
+    {@render output()}
+    <div class="layout">
+      <div class="column">
+        <Panel
+          title="Current job"
+          description="What this runner is working on right now, and the run it belongs to."
+        >
+          <RunnerJob job={runner.current_job} idle={liveState === 'idle' || liveState === 'busy'} />
+        </Panel>
 
-      <Panel
-        title="Timeline"
-        description="How long it spent in each state. This is a summary of the runner's life rather than an audit trail: a runner that went idle, busy and idle again shows only the most recent of those."
-      >
-        <RunnerTimeline entries={timeline} {running} />
-      </Panel>
+        <Panel
+          title="Timeline"
+          description="How long it spent in each state. This is a summary of the runner's life rather than an audit trail: a runner that went idle, busy and idle again shows only the most recent of those."
+        >
+          <RunnerTimeline entries={timeline} {running} />
+        </Panel>
 
-      <Panel title="Resource usage" description="As the host's agent last reported it.">
-        {#if runner.cpu_resource}
-          <p class="text-sm text-muted-foreground">
-            CPU allocation: {runner.cpu_resource.current_cpus ?? 'Not reported'} current ·
-            {runner.cpu_resource.guaranteed_cpus ?? 'Not reported'} guaranteed ·
-            {runner.cpu_resource.ceiling_cpus ?? 'Not reported'} ceiling
-          </p>
-          {#if runner.cpu_resource.sized_for_cpus}
+        <Panel title="Resource usage" description="As the host's agent last reported it.">
+          {#if runner.cpu_resource}
             <p class="text-sm text-muted-foreground">
-              Builds sized for {runner.cpu_resource.sized_for_cpus} CPUs: Cargo, .NET and the JVM were
-              started with workers for the ceiling, so a boost that arrives mid-job can be used.
+              CPU allocation: {runner.cpu_resource.current_cpus ?? 'Not reported'} current ·
+              {runner.cpu_resource.guaranteed_cpus ?? 'Not reported'} guaranteed ·
+              {runner.cpu_resource.ceiling_cpus ?? 'Not reported'} ceiling
+            </p>
+            {#if runner.cpu_resource.sized_for_cpus}
+              <p class="text-sm text-muted-foreground">
+                Builds sized for {runner.cpu_resource.sized_for_cpus} CPUs: Cargo, .NET and the JVM were
+                started with workers for the ceiling, so a boost that arrives mid-job can be used.
+              </p>
+            {/if}
+          {/if}
+          {#if runner.resource_sample?.sampled_at}
+            <p class="text-sm text-muted-foreground">
+              Last successful sample: {formatAbsolute(runner.resource_sample.sampled_at)}. Values
+              may be retained if sampling fails.
+            </p>
+          {:else}
+            <p class="text-sm text-muted-foreground">Sample freshness is unknown.</p>
+          {/if}
+          {#if runner.resource_sample?.cpu_throttling}
+            <p class="text-sm text-muted-foreground">
+              CPU quota throttled {runner.resource_sample.cpu_throttling.throttled_periods ?? 0} of {runner
+                .resource_sample.cpu_throttling.periods ?? 0} periods, totalling {(
+                (runner.resource_sample.cpu_throttling.throttled_nanoseconds ?? 0) / 1e9
+              ).toFixed(2)} seconds since this workload started.
             </p>
           {/if}
-        {/if}
-        {#if runner.resource_sample?.sampled_at}
-          <p class="text-sm text-muted-foreground">
-            Last successful sample: {new Date(runner.resource_sample.sampled_at).toLocaleString()}.
-            Values may be retained if sampling fails.
-          </p>
-        {:else}
-          <p class="text-sm text-muted-foreground">Sample freshness is unknown.</p>
-        {/if}
-        {#if runner.resource_sample?.cpu_throttling}
-          <p class="text-sm text-muted-foreground">
-            CPU quota throttled {runner.resource_sample.cpu_throttling.throttled_periods ?? 0} of {runner
-              .resource_sample.cpu_throttling.periods ?? 0} periods, totalling {(
-              (runner.resource_sample.cpu_throttling.throttled_nanoseconds ?? 0) / 1e9
-            ).toFixed(2)} seconds since this workload started.
-          </p>
-        {/if}
-        <RunnerResources
-          cpuPercent={runner.cpu_percent}
-          memoryBytes={runner.memory_bytes}
-          limits={runner.pool?.resources}
-          allocatedCpus={runner.allocated_cpus}
-          allocatedMemoryMb={runner.allocated_memory_mb}
-          allocationSource={runner.allocation_source}
-          hostThrottle={(fleet.host(runner.host_id) ?? runner.host)?.throttle}
-          backend={(runner.pool ?? fleet.pool(runner.pool_id))?.backend}
-          lentMemoryMb={runner.memory_resource?.lent_mb}
-        />
-      </Panel>
-    </div>
-
-    <div class="column">
-      <Panel title="Details">
-        <RunnerFacts {runner} />
-      </Panel>
-
-      {#if memoryCards.length > 0}
-        <Panel
-          title="Memory and folders"
-          description="What the memory valve has done for this runner, and which of its folders are kept in memory."
-        >
-          <div class="memory-cards" data-testid="memory-cards">
-            {#each memoryCards as badge (badge.key)}
-              <div class="memory-card"><MemoryBadgeCard {badge} /></div>
-            {/each}
-          </div>
+          <RunnerResources
+            cpuPercent={runner.cpu_percent}
+            memoryBytes={runner.memory_bytes}
+            limits={runner.pool?.resources}
+            allocatedCpus={runner.allocated_cpus}
+            allocatedMemoryMb={runner.allocated_memory_mb}
+            allocationSource={runner.allocation_source}
+            hostThrottle={(fleet.host(runner.host_id) ?? runner.host)?.throttle}
+            backend={(runner.pool ?? fleet.pool(runner.pool_id))?.backend}
+            lentMemoryMb={runner.memory_resource?.lent_mb}
+          />
         </Panel>
-      {/if}
-    </div>
-  </div>
+      </div>
 
-  <div class="output">
-    <Panel title="Job output" description="Build output streamed live from this runner.">
-      {#snippet actions()}
-        {#if runner?.current_job?.html_url}
-          <Button href={runner.current_job.html_url} newTab iconAfter={ExternalLink}
-            >Open on GitHub</Button
+      <div class="column">
+        <Panel title="Details">
+          <RunnerFacts {runner} />
+        </Panel>
+
+        {#if memoryCards.length > 0}
+          <Panel
+            title="Memory and folders"
+            description="What the memory valve has done for this runner, and which of its folders are kept in memory."
           >
-        {/if}
-      {/snippet}
-      <div class="job-output">
-        {#if runner.current_job}
-          {#if (runner.current_job.steps ?? []).length > 0}
-            <details class="steps-summary">
-              <summary>Step summary</summary>
-              <JobSteps
-                steps={runner.current_job.steps ?? []}
-                failedStep={runner.current_job.failed_step ?? null}
-                running={runner.current_job.state === 'in_progress'}
-              />
-            </details>
-          {:else}
-            <p>GitHub has not reported any steps yet.</p>
-          {/if}
-          {#if !runner.current_job.html_url}<p>
-              GitHub has not supplied an output link for this job yet.
-            </p>{/if}
-        {:else}
-          <p>{noJobDescription}</p>
-          {#if terminal}<div><Button href="/workflows">View workflows</Button></div>{/if}
-        {/if}
-        {#if hasBuild}
-          {#if runner.logs_available === false}
-            <EmptyState icon={Unplug} title="Live output is unavailable" description={logsReason} />
-          {:else}
-            {#key id}<div class="log-frame">
-                <LogViewer runnerId={id} runnerName={runner.name} buildOutput />
-              </div>{/key}
-          {/if}
+            <div class="memory-cards" data-testid="memory-cards">
+              {#each memoryCards as badge (badge.key)}
+                <div class="memory-card"><MemoryBadgeCard {badge} /></div>
+              {/each}
+            </div>
+          </Panel>
         {/if}
       </div>
-    </Panel>
-    {#if !hasBuild}
-      <details class="diagnostics" bind:open={diagnosticsOpen}>
-        <summary>Runner diagnostics</summary>
-        <p class="diagnostics-note">
-          Raw startup, registration and worker messages for troubleshooting this runner. Workflow
-          step output is available on GitHub.
-        </p>
-        {#if diagnosticsOpen && runner.logs_available === false}
-          <div class="unavailable">
-            <EmptyState
-              icon={Unplug}
-              title="The log cannot be read right now"
-              description={logsReason}
-            >
-              {#if liveState !== 'removed'}<Button variant="secondary" href="/hosts"
-                  >Check the hosts</Button
-                >{/if}
-            </EmptyState>
-          </div>
-        {:else if diagnosticsOpen}
-          {#key id}<div class="log-frame">
-              <LogViewer runnerId={id} runnerName={runner.name} />
-            </div>{/key}
-        {/if}
-      </details>
-    {/if}
+    </div>
   </div>
-  <RunnerInsights poolId={runner.pool_id ?? ''} />
 {/if}
 
 <RunnerConfirm
@@ -595,20 +654,20 @@
     gap: var(--z-space-4);
     align-items: start;
   }
+  .layout + :is(.output, .log-skeleton),
+  :is(.output, .log-skeleton) + .layout {
+    margin-top: var(--z-space-6);
+  }
   .column {
     display: flex;
     flex-direction: column;
     gap: var(--z-space-4);
     min-width: 0;
   }
-  .log-skeleton {
-    margin-top: var(--z-space-6);
-  }
   .output {
     display: flex;
     flex-direction: column;
     gap: var(--z-space-3);
-    margin-top: var(--z-space-6);
   }
   .job-output {
     display: flex;
@@ -644,7 +703,7 @@
   }
   .unavailable {
     border: var(--z-border-width) solid var(--z-border);
-    border-radius: var(--z-radius-md);
+    border-radius: var(--z-radius-xl);
     background: var(--z-surface);
   }
   @media (max-width: 1180px) {

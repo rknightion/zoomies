@@ -10,41 +10,25 @@
 import type { Problem } from '../api/types';
 
 /**
- * A pool.dangerous problem is raised once per weakened setting on the same
- * pool -- persistent runners, the host docker socket, docker-in-docker, root
- * -- so it shares a code and a target across genuinely different problems,
- * with the title the only thing that separates them. The two host codes below
- * are raised once per container backend on the same host (docker and podman)
- * and name the backend in the title for the same reason. No other code does
- * this, and every one of those titles is a fixed sentence, never one built
- * from a count that changes between reconciliation passes.
- */
-const CODES_DISTINGUISHED_BY_TITLE: ReadonlySet<string> = new Set([
-  'pool.dangerous',
-  'host.limits_unenforceable',
-  'host.shared_folder_unmounted',
-]);
-
-/**
- * The identity of a problem across refreshes.
+ * The identity of a problem across refreshes: the controller's own `key`.
  *
- * Deliberately built from what the problem is *about* rather than from its
- * prose: "5 webhook deliveries were rejected" becoming "6 webhook deliveries
- * were rejected" is the same fault, and re-asking about it every minute is the
- * nagging the dismissals exist to stop. That is why the title only joins the
- * key for the handful of codes that need it to tell two simultaneous problems
- * apart -- folding it in for every pool-targeted problem would make
- * "21 jobs waiting" and "22 jobs waiting" different faults, undoing a
- * dismissal every time the queue length moved.
+ * It is built there from what the problem is about rather than from its prose, so
+ * "5 webhook deliveries were rejected" becoming "6" is the same fault; see
+ * problemKey in internal/controller/problem_spells.go. The fallback is for the
+ * problems it does not name, which are a pool's own warnings.
  */
 export function problemKey(problem: Problem): string {
-  return [
-    problem.code,
-    problem.target_kind ?? '',
-    problem.target_id ?? '',
-    problem.setting ?? '',
-    CODES_DISTINGUISHED_BY_TITLE.has(problem.code) ? (problem.title ?? '') : '',
-  ].join('|');
+  return problem.key || targetKey(problem);
+}
+
+/**
+ * The name made of the target alone, which is what a problem went by before the
+ * controller named it. It named some of them after what they are about, where the
+ * target is only the newest example, so a dismissal from before then is under this.
+ */
+export function targetKey(problem: Problem): string {
+  const { code, target_kind = '', target_id = '', setting = '' } = problem;
+  return [code, target_kind, target_id, setting, ''].join('|');
 }
 
 /**
@@ -57,4 +41,44 @@ export function problemKey(problem: Problem): string {
  */
 export function problemTypeKey(problem: Problem): string {
   return `type:${problem.code}`;
+}
+
+/**
+ * Keys for drawing a list of problems: each problem's identity, numbered where
+ * two in the list share one. Svelte stops drawing a whole list on a repeated
+ * key, so two problems nobody foresaw being raised together would otherwise be
+ * a bell that opens nothing at exactly the moment several things are wrong.
+ */
+export function rowKeys(problems: readonly Problem[]): string[] {
+  const seen = new Map<string, number>();
+  return problems.map((problem) => {
+    const key = problemKey(problem);
+    const n = (seen.get(key) ?? 0) + 1;
+    seen.set(key, n);
+    return n === 1 ? key : `${key}|#${n}`;
+  });
+}
+
+/** Two of a kind are read faster than they are opened. */
+const FOLD_AT = 3;
+
+/**
+ * A list with the problems that are alike put together: three or more of one
+ * severity and code become one entry, where the first of them stood. For the
+ * lists people read only. Each keeps its own identity and dismissal, and the
+ * counts stay whole, because fifty-seven silent hosts really are fifty-seven.
+ */
+export function foldLike(problems: readonly Problem[]): Problem[][] {
+  const kinds = new Map<string, Problem[]>();
+  const kindOf = (problem: Problem) => `${problem.severity}|${problem.code}`;
+  for (const problem of problems) {
+    const like = kinds.get(kindOf(problem));
+    if (like) like.push(problem);
+    else kinds.set(kindOf(problem), [problem]);
+  }
+  return problems.flatMap((problem) => {
+    const like = kinds.get(kindOf(problem)) ?? [];
+    if (like.length < FOLD_AT) return [[problem]];
+    return like[0] === problem ? [like] : [];
+  });
 }

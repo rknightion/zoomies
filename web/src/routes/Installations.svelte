@@ -21,6 +21,7 @@
     listInstallations,
     verifyInstallation,
   } from '$lib/api/client';
+  import { unwatched } from '$lib/api/reads';
   import { events } from '$lib/api/sse';
   import type { Installation, InstallationHealth } from '$lib/api/types';
   import { formatNumber, pluralise } from '$lib/format';
@@ -91,7 +92,10 @@
   // An installation going unhealthy is news; the list reloads rather than
   // patching one row, because pool counts move with it.
   $effect(() =>
-    events.subscribe(['installation.updated', 'installation.deleted'], () => (reload += 1)),
+    events.subscribe(
+      ['installation.updated', 'installation.deleted', 'resync'],
+      () => (reload += 1),
+    ),
   );
 
   /**
@@ -104,7 +108,7 @@
     const results = await Promise.allSettled(
       rows.map(async (row) => ({
         id: row.id ?? '',
-        rate: await getRateLimit(row.id ?? '', signal),
+        rate: await unwatched(() => getRateLimit(row.id ?? '', signal)),
       })),
     );
     if (signal.aborted) return;
@@ -286,7 +290,7 @@
   {/if}
 </PageHeader>
 
-<PageBand page="installations" line={bandLine} stats={bandFigures}>
+<PageBand page="installations" line={bandLine} failed={error !== null} stats={bandFigures}>
   <!-- The figure counts the connections low on quota; the bars show how low. -->
   {#snippet aside()}
     {#if !loading && !error}<BandQuota {installations} {rates} />{/if}
@@ -425,7 +429,7 @@
     gap: var(--z-space-3);
     padding: var(--z-space-5);
     border: var(--z-border-width) solid var(--z-border);
-    border-radius: var(--z-radius-md);
+    border-radius: var(--z-radius-xl);
     background: var(--z-surface);
   }
   .need-admin {

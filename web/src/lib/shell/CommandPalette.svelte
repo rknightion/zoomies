@@ -12,6 +12,7 @@
     ChartNoAxesCombined,
     CircleSlash,
     Cloud,
+    GitCompareArrows,
     GitPullRequestArrow,
     HardDrive,
     LayoutDashboard,
@@ -29,12 +30,15 @@
     Trophy,
     TriangleAlert,
     Workflow,
+    Wrench,
   } from '@lucide/svelte';
   import type { LucideIcon } from '@lucide/svelte';
-  import { cordonHost, drainRunner } from '../api/client';
+  import { drainRunner } from '../api/client';
   import { eli } from '../assistant/eli.svelte';
   import { layers, trapFocus } from '../keys';
+  import { roleLabel } from '../roles';
   import { router } from '../router';
+  import { SETTINGS_PAGES, settingsPath } from '../settings/pages';
   import { fleet } from '../state/fleet.svelte';
   import { notifications } from '../state/notifications.svelte';
   import { prefs } from '../state/prefs.svelte';
@@ -42,9 +46,9 @@
   import { session } from '../state/session.svelte';
   import { theme } from '../state/theme.svelte';
   import { toasts } from '../state/toasts.svelte';
-  import { pluralise } from '../format';
+  import { cordon } from '../hosts/actions';
   import { slotsOf } from '../hosts/slots';
-  import { runnerStatus } from '../status';
+  import { poolStatus, runnerStatus } from '../status';
   import EmptyState from '../components/EmptyState.svelte';
   import Logo from '../components/Logo.svelte';
   import { hiddenFromVisitors } from './sections';
@@ -65,16 +69,22 @@
     keywords?: string;
     /** Shown on the right: a state, a pool name. */
     detail?: string;
+    /**
+     * Set when the first word holds the word for doing the opposite, and so has
+     * to be typed from its start. "cordon web-3" is inside "uncordon web-3", and
+     * Enter put back a host somebody meant to keep out.
+     */
+    exactVerb?: boolean;
+    /**
+     * A sentence about the entry. A word of it finds the entry, below anything
+     * that is named for the word; its letters are never matched one by one,
+     * because nearly any typing can be picked out of a sentence that way.
+     */
+    about?: string;
+    /** The page this goes to, where a visitor may be kept from it. */
+    path?: string;
     run: () => void;
   }
-
-  /** Where each "Go to" command a visitor might be kept from leads. */
-  const GO_PATHS: Readonly<Record<string, string>> = {
-    'go-migrate': '/migrate',
-    'go-ai-context': '/kennel/ai-context',
-    'go-audit': '/audit',
-    'go-settings': '/settings',
-  };
 
   /** Enough to find anything an operator is looking at, without a 5000-row scan. */
   const ENTITY_LIMIT = 300;
@@ -165,10 +175,20 @@
         run: () => router.navigate('/installations'),
       },
       {
+        id: 'go-repairs',
+        group: 'Go to',
+        label: 'Eli repairs',
+        about: 'Pull request repairs: catch failed PR checks and review repair offers.',
+        icon: Wrench,
+        path: '/repairs',
+        run: () => router.navigate('/repairs'),
+      },
+      {
         id: 'go-migrate',
         group: 'Go to',
         label: 'Migrate repositories',
         icon: GitPullRequestArrow,
+        path: '/migrate',
         run: () => router.navigate('/migrate'),
       },
       {
@@ -183,6 +203,7 @@
         group: 'Go to',
         label: 'AI Context',
         icon: BookOpenText,
+        path: '/kennel/ai-context',
         run: () => router.navigate('/kennel/ai-context'),
       },
       {
@@ -190,6 +211,7 @@
         group: 'Go to',
         label: 'Audit',
         icon: ScrollText,
+        path: '/audit',
         run: () => router.navigate('/audit'),
       },
       {
@@ -197,16 +219,14 @@
         group: 'Go to',
         label: 'Settings',
         icon: Settings,
+        path: '/settings',
         run: () => router.navigate('/settings'),
       },
       {
         id: 'problems',
         group: 'Action',
         label: 'Show problems',
-        detail:
-          notifications.active.length === 0
-            ? 'nothing needs your attention'
-            : pluralise(notifications.active.length, 'problem'),
+        detail: notifications.sentence,
         icon: TriangleAlert,
         run: () => (notifications.open = true),
       },
@@ -219,6 +239,33 @@
         run: () => theme.cycle(),
       },
     ];
+
+    // A comparison is started from Jobs, so nothing else on screen names it.
+    out.push({
+      id: 'go-comparisons',
+      group: 'Go to',
+      label: 'Comparisons',
+      about: 'Compare two sets of runs.',
+      icon: GitCompareArrows,
+      path: '/comparisons',
+      run: () => router.navigate('/comparisons'),
+    });
+
+    // Every page of Settings, because "Settings" is not what somebody looking
+    // for a backup or a token types. One above the reader's role is listed and
+    // says so, as the Settings rail lists it.
+    for (const page of SETTINGS_PAGES) {
+      out.push({
+        id: `settings-${page.id}`,
+        group: 'Settings',
+        label: page.label,
+        about: page.description,
+        detail: session.can(page.needs) ? undefined : `needs the ${roleLabel(page.needs)} role`,
+        icon: page.icon,
+        path: settingsPath(page.id),
+        run: () => router.navigate(settingsPath(page.id)),
+      });
+    }
 
     // Only where there is an Eli to ask.
     if (eli.available) {
@@ -282,7 +329,10 @@
         group: 'Pool',
         label: pool.name ?? id,
         keywords: `${id} ${(pool.labels ?? []).join(' ')}`,
-        detail: pool.enabled === false ? 'disabled' : `${pool.counts?.live ?? 0} live`,
+        detail:
+          pool.enabled === false
+            ? poolStatus(pool).label.toLowerCase()
+            : `${pool.counts?.live ?? 0} live`,
         icon: Boxes,
         run: () => router.navigate(`/pools/${id}`),
       });
@@ -301,13 +351,15 @@
         icon: Server,
         run: () => router.navigate(`/runners/${id}`),
       });
-      if (canOperate && (runner.state === 'idle' || runner.state === 'busy')) {
+      // Not a busy one: the controller refuses that without being told the job
+      // may be cut short, which its own page asks and one keypress cannot.
+      if (canOperate && runner.state === 'idle') {
         out.push({
           id: `drain-${id}`,
           group: 'Action',
           label: `Drain ${runner.name ?? id}`,
           keywords: `drain ${id}`,
-          detail: 'idle runners only; a busy one is refused here',
+          detail: 'takes no more work, and stops',
           icon: CircleSlash,
           run: () =>
             void fleet.optimistic(
@@ -330,23 +382,23 @@
         keywords: `${id} ${host.address ?? ''}`,
         detail: host.cordoned ? 'cordoned' : `${host.active_runners ?? 0} of ${slotsOf(host)}`,
         icon: HardDrive,
-        run: () => router.navigate('/hosts'),
+        run: () => router.navigate(`/hosts/${id}`),
       });
-      if (canOperate && !host.cordoned) {
+      if (canOperate) {
+        // One command per host, whichever way round it is: a host cordoned from
+        // here could not be found here to be put back.
+        const verb = host.cordoned ? 'Uncordon' : 'Cordon';
         out.push({
           id: `cordon-${id}`,
           group: 'Action',
-          label: `Cordon ${host.name ?? id}`,
-          keywords: `cordon ${id}`,
-          detail: 'keeps its runners, accepts no new ones',
+          label: `${verb} ${host.name ?? id}`,
+          keywords: id,
+          detail: host.cordoned
+            ? 'lets it take new runners again'
+            : 'keeps its runners, accepts no new ones',
+          exactVerb: Boolean(host.cordoned),
           icon: CircleSlash,
-          run: () =>
-            void fleet.optimistic(
-              id,
-              { cordoned: true },
-              () => cordonHost(id, { cordoned: true }),
-              `Could not cordon ${host.name ?? id}`,
-            ),
+          run: () => void cordon(host, !host.cordoned),
         });
       }
     }
@@ -354,10 +406,7 @@
     // A visitor is not offered the pages the sidebar hides from them, for the
     // reason it hides them: each would only answer "sign in to see this".
     if (!session.visitor) return out;
-    return out.filter((command) => {
-      const path = GO_PATHS[command.id];
-      return path === undefined || !hiddenFromVisitors(path);
-    });
+    return out.filter(({ path }) => path === undefined || !hiddenFromVisitors(path));
   });
 
   /**
@@ -367,9 +416,16 @@
   function score(command: Command, needle: string): number {
     const haystack = `${command.label} ${command.keywords ?? ''}`.toLowerCase();
     const label = command.label.toLowerCase();
+    if (command.exactVerb) {
+      const verb = label.split(' ', 1)[0] ?? '';
+      const rest = haystack.slice(verb.length);
+      const typed = needle.split(/\s+/);
+      if (!typed.every((word) => verb.startsWith(word) || rest.includes(word))) return -1;
+    }
     if (label.startsWith(needle)) return 1000 - label.length;
     const index = haystack.indexOf(needle);
     if (index >= 0) return 500 - index;
+    if (command.about?.toLowerCase().includes(needle)) return 150;
     let cursor = 0;
     for (const character of needle) {
       cursor = haystack.indexOf(character, cursor);

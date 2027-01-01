@@ -1220,6 +1220,15 @@ func noHostWarning(p *store.Pool, fit controller.HostFit) (why, fix string) {
 			return fmt.Sprintf("no host reports itself as %s, so every runner this pool asks for would wait for a host that does not exist.", platform),
 				fmt.Sprintf("join a %s host to this fleet, or change the host selector to a platform it already has.", platform)
 		}
+		// An empty selector reaches every host, so there are none.
+		if len(p.HostSelector) == 0 {
+			host := "a host"
+			if platform := p.Platform.Describe(); platform != "" {
+				host = "a " + platform + " host"
+			}
+			return "no host has joined this fleet yet, so every runner this pool asks for would wait for one.",
+				"add " + host + " from the Hosts page."
+		}
 		return "no host matches this pool's host selector, so every runner it asks for would wait for a host that does not exist.",
 			"relax the host selector, or label a host to match it."
 	}
@@ -1513,7 +1522,7 @@ func (s *Server) handleDeletePool(w http.ResponseWriter, r *http.Request) {
 		}
 		conflict(w, fmt.Sprintf("%s still has %s finishing, so it was not deleted: deleting the pool now would "+
 			"take their records with it and the jobs they are running would be killed a couple of minutes later. "+
-			"They have been told to stop and will go as their jobs finish; delete the pool again once they have. "+
+			"They have been told to stop, and go when their jobs finish or the drain grace runs out; delete the pool again once they have. "+
 			"To stop them now and lose those jobs, delete it with force=true.",
 			p.Name, runnerCount(live)))
 		return

@@ -14,8 +14,10 @@
 -->
 <script lang="ts">
   import { pluralise } from '$lib/format';
+  import { countErrors, needsSomeone } from '$lib/problems/attention';
   import { severityStatus } from '$lib/status';
   import { notifications, SEVERITY_NOUN } from '$lib/state/notifications.svelte';
+  import { session } from '$lib/state/session.svelte';
   import Skeleton from '$lib/components/Skeleton.svelte';
   import StatusDot from '$lib/components/StatusDot.svelte';
 
@@ -32,14 +34,27 @@
 
   let { loading = false, setupPending = false, class: className = '' }: Props = $props();
 
-  const active = $derived(notifications.active);
+  const needed = $derived(notifications.active.filter(needsSomeone));
+  const notes = $derived(notifications.active.length - needed.length);
   const dismissed = $derived(notifications.dismissed);
-  const worst = $derived(notifications.worst);
+  const worst = $derived(needed.length > 0 ? notifications.worst : null);
   const status = $derived(severityStatus(worst ?? 'info'));
 
   /** "1 error and 2 warnings", worst first. */
   const counts = $derived(
-    notifications.groups.map((g) => pluralise(g.items.length, SEVERITY_NOUN[g.severity])),
+    notifications.groups
+      .filter(needsSomeone)
+      .map((g) => pluralise(g.items.length, SEVERITY_NOUN[g.severity])),
+  );
+
+  /** What the drawer holds that is not asking for anybody. */
+  const aside = $derived(
+    [
+      notes > 0 ? `${pluralise(notes, 'note')} to read` : '',
+      dismissed.length > 0 ? `${pluralise(dismissed.length, 'problem')} dismissed` : '',
+    ]
+      .filter(Boolean)
+      .join(', '),
   );
 
   /**
@@ -50,7 +65,7 @@
    * installation is not misconfigured, it is unfinished -- so the line stands
    * down and lets the checklist be the message.
    */
-  const silent = $derived(!loading && active.length === 0 && setupPending);
+  const silent = $derived(!loading && needed.length === 0 && setupPending);
 
   function open(): void {
     notifications.open = true;
@@ -61,20 +76,22 @@
   <div class="summary {className}" data-severity={worst ?? 'none'}>
     {#if loading}
       <Skeleton width="14rem" height="var(--z-text-base)" />
-    {:else if active.length > 0}
+    {:else if needed.length > 0}
       <StatusDot {status} size="sm" />
       <p class="line">
         {#each counts as count, i (count)}{i > 0 ? ' and ' : ''}<strong>{count}</strong>{/each}
-        {active.length === 1 ? 'needs' : 'need'} your attention.
+        {#if session.visitor}{needed.length === 1 ? 'is' : 'are'} open{:else}{needed.length === 1
+            ? 'needs'
+            : 'need'} your attention{/if}{notes > 0 ? `, plus ${pluralise(notes, 'note')}` : ''}.
       </p>
       <button type="button" class="review" onclick={open}>Review</button>
     {:else}
       <p class="line quiet">
-        No fleet problems need your attention.
-        {#if dismissed.length > 0}
-          <button type="button" class="review" onclick={open}>
-            {pluralise(dismissed.length, 'problem')} dismissed
-          </button>
+        No {countErrors(dismissed) > 0 ? 'new ' : ''}fleet problems {session.visitor
+          ? 'are open'
+          : 'need your attention'}.
+        {#if aside}
+          <button type="button" class="review" onclick={open}>{aside}</button>
         {/if}
       </p>
     {/if}
@@ -90,7 +107,7 @@
     padding: var(--z-space-2) var(--z-space-3);
     border: var(--z-border-width) solid var(--z-border);
     border-left-width: var(--z-border-width-rail);
-    border-radius: var(--z-radius-md);
+    border-radius: var(--z-radius-xl);
     background: var(--z-surface);
   }
   /* Nothing wrong is not a card: it is a line of text where the card was. */
@@ -137,5 +154,10 @@
   }
   .review:hover {
     text-decoration: underline;
+  }
+  @media (max-width: 768px) {
+    .review {
+      min-height: var(--z-control-touch);
+    }
   }
 </style>

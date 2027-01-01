@@ -203,9 +203,14 @@ func TestNudgesCoalesce(t *testing.T) {
 			base, quiet = now, time.Now()
 		}
 	}
+	// Passes are held off until the whole burst is in: a slow runner can stop
+	// this loop part-way, and a pass that finishes in the gap is rightly followed
+	// by another for the nudges still to come.
+	h2.c.reconcileMu.Lock()
 	for range 50 {
 		h2.c.Nudge()
 	}
+	h2.c.reconcileMu.Unlock()
 	eventually(t, 10*time.Second, "the nudged reconcile pass", func() bool {
 		return h2.c.passes.Load() > base
 	})
@@ -267,7 +272,7 @@ func TestSchedulerDrainsIdleRunnersAndNeverBusyOnes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListScalingEvents: %v", err)
 	}
-	if len(evs) != 1 || !strings.Contains(evs[0].Reason, "pool is disabled") {
+	if len(evs) != 1 || !strings.Contains(evs[0].Reason, "pool is paused or out of use") {
 		t.Fatalf("scaling events = %+v, want one naming the disabled pool", evs)
 	}
 }

@@ -14,11 +14,18 @@
 -->
 <script lang="ts">
   import { CircleSlash, Trash2, Unplug } from '@lucide/svelte';
-  import { deleteMachine, drainMachine, getMachine, releaseMachine } from '$lib/api/client';
+  import {
+    ApiError,
+    deleteMachine,
+    drainMachine,
+    getMachine,
+    releaseMachine,
+  } from '$lib/api/client';
   import { events } from '$lib/api/sse';
   import type { Machine } from '$lib/api/types';
   import { NO_VALUE, pluralise } from '$lib/format';
   import { router } from '$lib/router';
+  import { needsRole } from '$lib/roles';
   import { machineStatus } from '$lib/status';
   import { session } from '$lib/state/session.svelte';
   import { toasts } from '$lib/state/toasts.svelte';
@@ -45,6 +52,8 @@
   let error = $state<unknown>(null);
   let reload = $state(0);
   let showing = '';
+  /** What the stream said while a read was in flight, which is newer than its answer. */
+  let frame: Machine | null = null;
   let deleteOpen = $state(false);
   let releaseOpen = $state(false);
   let releasing = $state(false);
@@ -59,9 +68,10 @@
     void reload;
     const controller = new AbortController();
     loading = true;
+    frame = null;
     void getMachine(machineId, controller.signal)
       .then((row) => {
-        machine = row;
+        machine = frame ?? row;
         error = null;
       })
       .catch((cause: unknown) => {
@@ -76,10 +86,11 @@
     const machineId = id;
     if (machineId === '') return;
     const stop = events.subscribe('machine.updated', (row) => {
-      if (row.id === machineId) machine = row;
+      if (row.id === machineId) machine = frame = row;
     });
     return () => stop();
   });
+  $effect(() => events.subscribe('resync', () => (reload += 1)));
 
   $effect(() => {
     if (machine?.name) router.setTitle(machine.name);
@@ -154,7 +165,7 @@
 {#if loading && !machine}
   <PageHeader title="Machine" breadcrumb={[{ label: 'Providers', href: '/providers' }]} />
   <Skeleton lines={6} />
-{:else if error || !machine}
+{:else if !machine || (error instanceof ApiError && error.isNotFound)}
   <PageHeader title="Machine" breadcrumb={[{ label: 'Providers', href: '/providers' }]} />
   <ErrorState {error} title="That machine could not be read" onretry={() => (reload += 1)} />
 {:else}
@@ -182,7 +193,13 @@
       </p>
     {/snippet}
     {#if m.state === 'ready'}
-      <Button icon={CircleSlash} disabled={!canOperate} onclick={() => void drain()}>Drain</Button>
+      <Button
+        icon={CircleSlash}
+        disabled={!canOperate}
+        reason={canOperate ? undefined : needsRole('operator')}
+        lock
+        onclick={() => void drain()}>Drain</Button
+      >
     {/if}
     {#if canAdmin && m.state === 'quarantined'}
       <!-- Nothing can delete a quarantined machine: its resource may belong to
@@ -271,7 +288,7 @@
 
     <Panel
       title="How it got here"
-      description="One row per phase it actually reached. A phase it skipped is absent rather than shown as nothing."
+      description="The steps it went through, in order. A step it skipped is left out."
     >
       <MachineTimeline entries={m.timeline ?? []} {running} />
     </Panel>
